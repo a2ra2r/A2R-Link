@@ -1,0 +1,311 @@
+name: Build A2R Link APK
+
+# الريبو فيه ملفين بس: MainActivity.kt (البرنامج كله + الأيقونة في آخره) و .github/workflows/build.yml
+# البناء بيعمل مشروع أندرويد كامل من الملف ده، يوقّعه بتوقيع ثابت، ويحط الـ APK في Releases.
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Tools (Kotlin 2.1.0 + Android SDK 35)
+        run: |
+          set -euo pipefail
+          KV=2.1.0
+          curl -sSfL -o "$RUNNER_TEMP/kotlinc.zip" "https://github.com/JetBrains/kotlin/releases/download/v$KV/kotlin-compiler-$KV.zip"
+          unzip -q "$RUNNER_TEMP/kotlinc.zip" -d "$RUNNER_TEMP"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SDKM" || SDKM=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          echo "KOTLINC_HOME=$RUNNER_TEMP/kotlinc" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-35/android.jar" >> "$GITHUB_ENV"
+          echo "BT=$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_ENV"
+
+      # توقيع ثابت — كل نسخة بنفس التوقيع، فالتحديث بيتثبت فوق القديم من غير ما تمسح التطبيق.
+      # المفتاح بيتعمل من «جملة سر» واحدة في Secrets باسم A2R_SIGN_SECRET (مفيش ملف مفتاح في الريبو خالص).
+      - name: Signing key (ثابت من A2R_SIGN_SECRET)
+        env:
+          A2R_SIGN_SECRET: ${{ secrets.A2R_SIGN_SECRET }}
+        run: |
+          if [ ${#A2R_SIGN_SECRET} -lt 12 ]; then
+            echo "::warning title=التوقيع::مفيش Secret اسمه A2R_SIGN_SECRET (أو أقصر من 12 حرف) — النسخة دي متوقعة بمفتاح مؤقت وهتتطلب مسح التطبيق القديم"
+            echo "### ⚠️ التوقيع: مفتاح مؤقت (ضيف Secret اسمه A2R_SIGN_SECRET علشان التوقيع يثبت)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          KS_DIR="$RUNNER_TEMP/a2rks"
+          mkdir -p "$KS_DIR"
+          chmod 700 "$KS_DIR"
+          cat > "$KS_DIR/a2r_sign.py" <<'PYSIGN'
+          #!/usr/bin/env python3
+          # A2R Link: deterministic signing key from ONE secret phrase (GitHub secret A2R_SIGN_SECRET).
+          # Same phrase -> same RSA key + same certificate on every build -> APK signature never changes.
+          # Pure Python (no pip). Writes key.pem + cert.pem; the workflow packs them into a .p12 with openssl.
+          import hashlib, hmac, sys, os
+
+          def drbg(seed):
+              c = 0
+              while True:
+                  yield hashlib.sha256(seed + c.to_bytes(8, 'big')).digest()
+                  c += 1
+
+          class Rnd:
+              def __init__(self, seed):
+                  self.g = drbg(seed); self.buf = b''
+              def bytes(self, n):
+                  while len(self.buf) < n:
+                      self.buf += next(self.g)
+                  out, self.buf = self.buf[:n], self.buf[n:]
+                  return out
+              def int_below(self, n):
+                  k = (n.bit_length() + 7) // 8 + 8
+                  return int.from_bytes(self.bytes(k), 'big') % n
+
+          SMALL = [p for p in range(3, 2000, 2) if all(p % d for d in range(3, int(p ** 0.5) + 1, 2))]
+
+          def is_probable_prime(n, r):
+              if n < 2: return False
+              for p in SMALL:
+                  if n % p == 0: return n == p
+              d, s = n - 1, 0
+              while d % 2 == 0: d //= 2; s += 1
+              for _ in range(48):
+                  a = 2 + r.int_below(n - 3)
+                  x = pow(a, d, n)
+                  if x in (1, n - 1): continue
+                  for _ in range(s - 1):
+                      x = pow(x, 2, n)
+                      if x == n - 1: break
+                  else:
+                      return False
+              return True
+
+          def gen_prime(r, bits, e):
+              while True:
+                  c = int.from_bytes(r.bytes(bits // 8), 'big') | (3 << (bits - 2)) | 1
+                  if (c - 1) % e == 0: continue
+                  if is_probable_prime(c, r): return c
+
+          def der_len(n):
+              if n < 0x80: return bytes([n])
+              b = n.to_bytes((n.bit_length() + 7) // 8, 'big'); return bytes([0x80 | len(b)]) + b
+          def tlv(tag, body): return bytes([tag]) + der_len(len(body)) + body
+          def dint(v):
+              b = v.to_bytes(max(1, (v.bit_length() + 8) // 8), 'big'); return tlv(0x02, b)
+          def seq(*xs): return tlv(0x30, b''.join(xs))
+          def oid(s):
+              p = [int(x) for x in s.split('.')]; out = bytes([40 * p[0] + p[1]])
+              for v in p[2:]:
+                  enc = [v & 0x7f]; v >>= 7
+                  while v: enc.append(0x80 | (v & 0x7f)); v >>= 7
+                  out += bytes(reversed(enc))
+              return tlv(0x06, out)
+          def utf8(s): return tlv(0x0c, s.encode())
+          def gtime(s): return tlv(0x18, s.encode())
+          def pem(label, der):
+              import base64
+              b = base64.b64encode(der).decode()
+              return f'-----BEGIN {label}-----\n' + '\n'.join(b[i:i + 64] for i in range(0, len(b), 64)) + f'\n-----END {label}-----\n'
+
+          def build(secret):
+              seed = hmac.new(secret.encode(), b'a2r-link-apk-signing-v1', hashlib.sha256).digest()
+              r = Rnd(seed); e = 65537
+              while True:
+                  p = gen_prime(r, 1024, e); q = gen_prime(r, 1024, e)
+                  if p == q: continue
+                  if p < q: p, q = q, p
+                  n = p * q
+                  if n.bit_length() == 2048: break
+              d = pow(e, -1, (p - 1) * (q - 1))
+              key = seq(dint(0), dint(n), dint(e), dint(d), dint(p), dint(q), dint(d % (p - 1)), dint(d % (q - 1)), dint(pow(q, -1, p)))
+              sha256rsa = seq(oid('1.2.840.113549.1.1.11'), tlv(0x05, b''))
+              name = seq(tlv(0x31, seq(oid('2.5.4.3'), utf8('A2R Link'))), tlv(0x31, seq(oid('2.5.4.10'), utf8('A2R'))))
+              spki = seq(seq(oid('1.2.840.113549.1.1.1'), tlv(0x05, b'')), tlv(0x03, b'\x00' + seq(dint(n), dint(e))))
+              tbs = seq(tlv(0xa0, dint(2)), dint(1), sha256rsa, name,
+                        seq(gtime('20260101000000Z'), gtime('20760101000000Z')), name, spki)
+              h = hashlib.sha256(tbs).digest()
+              di = seq(seq(oid('2.16.840.1.101.3.4.2.1'), tlv(0x05, b'')), tlv(0x04, h))
+              k = 256
+              em = b'\x00\x01' + b'\xff' * (k - len(di) - 3) + b'\x00' + di
+              sig = pow(int.from_bytes(em, 'big'), d, n).to_bytes(k, 'big')
+              cert = seq(tbs, sha256rsa, tlv(0x03, b'\x00' + sig))
+              return pem('RSA PRIVATE KEY', key), pem('CERTIFICATE', cert), hashlib.sha256(cert).hexdigest()
+
+          if __name__ == '__main__':
+              secret = os.environ.get('A2R_SIGN_SECRET', '')
+              if len(secret) < 12:
+                  print('secret too short'); sys.exit(2)
+              out = sys.argv[1] if len(sys.argv) > 1 else '.'
+              k, c, fp = build(secret)
+              open(os.path.join(out, 'key.pem'), 'w').write(k)
+              open(os.path.join(out, 'cert.pem'), 'w').write(c)
+              print('cert sha256:', fp)
+          PYSIGN
+          python3 "$KS_DIR/a2r_sign.py" "$KS_DIR"
+          PW=$(printf '%s' "link-ks:$A2R_SIGN_SECRET" | sha256sum | cut -c1-40)
+          echo "::add-mask::$PW"
+          openssl pkcs12 -export -inkey "$KS_DIR/key.pem" -in "$KS_DIR/cert.pem" -name a2r -passout "pass:$PW" \
+            -keypbe AES-256-CBC -certpbe AES-256-CBC -macalg sha256 -out "$KS_DIR/a2r.p12"
+          rm -f "$KS_DIR/key.pem" "$KS_DIR/a2r_sign.py"
+          FP=$(openssl x509 -in "$KS_DIR/cert.pem" -noout -fingerprint -sha256 | cut -d= -f2)
+          echo "A2R_KS=$KS_DIR/a2r.p12" >> "$GITHUB_ENV"
+          echo "A2R_KS_PW=$PW" >> "$GITHUB_ENV"
+          echo "A2R_CERT_FP=$FP" >> "$GITHUB_ENV"
+          echo "### 🔏 التوقيع ثابت — بصمة الشهادة: \`$FP\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "(لازم البصمة دي تفضل هي هي في كل نسخة)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build APK
+        env:
+          VC: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          test -f MainActivity.kt || { echo "::error title=ملف ناقص::MainActivity.kt مش موجود في أول الريبو"; exit 1; }
+          G=gen; rm -rf "$G"; mkdir -p "$G/src" "$G/dex"
+          # 1) نفصل الكود عن الأيقونة (اللي في آخر الملف) ونتأكد إنها سليمة
+          python3 - <<'PYX'
+          import base64, hashlib, io, re, zipfile, sys
+          s = open('MainActivity.kt', encoding='utf-8').read()
+          i = s.find('/* A2R-ASSETS-BEGIN')
+          if i < 0: print('::error title=الملف ناقص::جزء A2R-ASSETS مش موجود في آخر MainActivity.kt (اتأكد إن الملف اترفع كامل)'); sys.exit(1)
+          j = s.find('A2R-ASSETS-END */', i)
+          if j < 0: print('::error title=الملف ناقص::آخر MainActivity.kt مقطوع (A2R-ASSETS-END مش موجود) — ارفع الملف تاني كامل'); sys.exit(1)
+          head = s[i:s.find('\n', i)]
+          want = re.search(r'sha256=([0-9a-f]{64})', head).group(1)
+          body = s[s.find('\n', i) + 1:j]
+          b64 = ''.join(l.strip() for l in body.splitlines() if re.fullmatch(r'[A-Za-z0-9+/=]+', l.strip() or '#'))
+          data = base64.b64decode(b64)
+          if hashlib.sha256(data).hexdigest() != want: print('::error title=الملف بايظ::الأيقونة اللي في آخر MainActivity.kt متغيرة أو ناقصة — ارفع الملف تاني من غير تعديل'); sys.exit(1)
+          zipfile.ZipFile(io.BytesIO(data)).extractall('gen')
+          open('gen/src/MainActivity.kt', 'w', encoding='utf-8').write(s[:i])
+          print('assets OK', len(data), 'bytes')
+          PYX
+          # 2) المانيفست — INTERNET هنا علشان السيرفر الصغير اللي A2R Home بيكلمه على واي فاي البيت بس
+          #    (الكود بيرفض أي طلب مش من الشبكة الداخلية، ومش بيبعت أي حاجة للإنترنت). مفيش VPN خالص.
+          cat > "$G/AndroidManifest.xml" <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.a2r.link">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+              <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"/>
+              <uses-permission android:name="android.permission.READ_PHONE_STATE" android:maxSdkVersion="28"/>
+              <application
+                  android:label="A2R Link"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:allowBackup="false"
+                  android:supportsRtl="true"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode|locale|layoutDirection|fontScale|density">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".LinkService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Local home-network server that answers the owner's A2R Home app with this device's data usage"/>
+                  </service>
+                  <service
+                      android:name=".SiteService"
+                      android:label="@string/acc_label"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/site_service" />
+                  </service>
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                          <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          XML
+          sed -i 's/^          //' "$G/AndroidManifest.xml"
+          # 3) Kotlin -> class
+          set -o pipefail
+          if ! "$KOTLINC_HOME/bin/kotlinc" "$G/src/MainActivity.kt" -cp "$ANDROID_JAR" -no-reflect -jvm-target 1.8 -nowarn -d "$G/app.jar" 2>&1 | tee "$G/kotlinc.log"; then
+            MSG=$(grep -E 'error:' "$G/kotlinc.log" | head -20 | cut -c1-300 | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
+            echo "::error title=خطأ في الكود::${MSG}"; exit 1
+          fi
+          test -f "$G/app.jar"
+          # 4) class -> dex (R8 بيصغّر الحجم ويشيل اللي مش مستخدم)
+          printf '%s\n' '-keep class com.a2r.link.MainActivity { <init>(); }' '-keep class com.a2r.link.LinkService { <init>(); }' '-keep class com.a2r.link.SiteService { <init>(); }' '-keep class com.a2r.link.BootReceiver { <init>(); }' '-dontobfuscate' '-keepattributes SourceFile,LineNumberTable' '-dontwarn **' > "$G/rules.pro"
+          java -cp "$BT/lib/d8.jar" com.android.tools.r8.R8 --release --min-api 21 --lib "$ANDROID_JAR" --pg-conf "$G/rules.pro" \
+            --output "$G/dex" "$G/app.jar" "$KOTLINC_HOME/lib/kotlin-stdlib.jar"
+          # 5) الموارد + الأيقونة
+          "$BT/aapt2" compile --dir "$G/res" -o "$G/res.zip"
+          "$BT/aapt2" link -o "$G/base.apk" -I "$ANDROID_JAR" --manifest "$G/AndroidManifest.xml" \
+            --min-sdk-version 21 --target-sdk-version 34 --version-code "$VC" --version-name "1.0.$VC" "$G/res.zip"
+          cp "$G/base.apk" "$G/unsigned.apk"
+          (cd "$G/dex" && zip -q -X ../unsigned.apk classes*.dex)
+          "$BT/zipalign" -p -f 4 "$G/unsigned.apk" "$G/aligned.apk"
+          # 6) التوقيع
+          if [ -z "${A2R_KS:-}" ]; then
+            A2R_KS="$RUNNER_TEMP/temp.p12"; A2R_KS_PW=temp-$RANDOM-$RANDOM
+            keytool -genkeypair -keystore "$A2R_KS" -storetype pkcs12 -storepass "$A2R_KS_PW" -keypass "$A2R_KS_PW" -alias a2r \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=A2R Link temp" > /dev/null 2>&1
+          fi
+          export A2R_KS_PW
+          "$BT/apksigner" sign --ks "$A2R_KS" --ks-type pkcs12 --ks-pass env:A2R_KS_PW --key-pass env:A2R_KS_PW --ks-key-alias a2r \
+            --min-sdk-version 21 --v1-signing-enabled true --v2-signing-enabled true --out A2R-Link.apk "$G/aligned.apk"
+          # 7) فحوصات: التوقيع، Android 5، والصلاحيات المسموحة بس (مفيش VPN)
+          GOT=$("$BT/apksigner" verify --print-certs A2R-Link.apk | grep -m1 'SHA-256 digest' | awk '{print $NF}')
+          WANT=$(echo "${A2R_CERT_FP:-}" | tr -d ':' | tr 'A-F' 'a-f')
+          if [ -n "$WANT" ] && [ "$GOT" != "$WANT" ]; then echo "::error title=التوقيع::الـ APK متوقع بمفتاح غير المتوقع ($GOT)"; exit 1; fi
+          B=$("$BT/aapt2" dump badging A2R-Link.apk)
+          echo "$B" | grep -iE "^package:|sdkVersion|application-label:|uses-permission|native-code" || true
+          echo "$B" | grep -qiE "^(min)?sdkVersion:'21'" || { echo "::error::minSdk مش 21"; exit 1; }
+          echo "$B" | grep -qi "BIND_VPN_SERVICE" && { echo "::error::VPN موجود!"; exit 1; } || true
+          PERMS=$(echo "$B" | grep -E "^uses-permission" | grep -vE "'android.permission.(INTERNET|ACCESS_NETWORK_STATE|ACCESS_WIFI_STATE|CHANGE_WIFI_MULTICAST_STATE|RECEIVE_BOOT_COMPLETED|FOREGROUND_SERVICE|FOREGROUND_SERVICE_SPECIAL_USE|POST_NOTIFICATIONS|PACKAGE_USAGE_STATS|READ_PHONE_STATE)'" || true)
+          [ -z "$PERMS" ] || { echo "::error::فيه صلاحيات زيادة: $PERMS"; exit 1; }
+          SZ=$(du -h A2R-Link.apk | cut -f1)
+          echo "### ✅ A2R Link 1.0.$VC — الحجم $SZ — Android 5 وأحدث — شبكة البيت بس، من غير VPN" >> "$GITHUB_STEP_SUMMARY"
+          echo "- توقيع الـ APK: \`$GOT\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: A2R-Link-1.0.${{ github.run_number }}
+          path: A2R-Link.apk
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: A2R Link v1.0.${{ github.run_number }}
+          files: A2R-Link.apk
