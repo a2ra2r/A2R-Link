@@ -74,7 +74,7 @@ import java.util.Calendar
 import java.util.Locale
 import java.util.concurrent.Executors
 
-const val VERSION = "1.0"
+const val VERSION = "1.1"
 const val HTTP_PORT = 47810
 const val UDP_PORT = 47811
 const val KEEP_DAYS = 62
@@ -481,7 +481,15 @@ object Usage {
         1000 -> Pair("android", "نظام أندرويد")
         else -> {
             val ps = try { c.packageManager.getPackagesForUid(uid) } catch (e: Exception) { null }
-            if (ps.isNullOrEmpty()) Pair("#uid$uid", "تطبيق ($uid)")
+            if (ps.isNullOrEmpty()) {
+                // لو الاسم مش باين: نجرب اسم الـ uid نفسه قبل ما نكتب الرقم
+                val nm = try { c.packageManager.getNameForUid(uid) } catch (e: Exception) { null }
+                when {
+                    nm.isNullOrEmpty() -> Pair("#uid$uid", "تطبيق ($uid)")
+                    nm.contains(':') -> Pair(nm.substringBefore(':'), "النظام")
+                    else -> Pair(nm, label(c, nm))
+                }
+            }
             else { val p = ps.sorted().first(); Pair(p, if (ps.size > 1 && uid < 10000) "النظام" else label(c, p)) }
         }
     }
