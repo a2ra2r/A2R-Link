@@ -272,7 +272,7 @@ jobs:
           # 5) الموارد + الأيقونة
           "$BT/aapt2" compile --dir "$G/res" -o "$G/res.zip"
           "$BT/aapt2" link -o "$G/base.apk" -I "$ANDROID_JAR" --manifest "$G/AndroidManifest.xml" \
-            --min-sdk-version 21 --target-sdk-version 34 --version-code "$VC" --version-name "1.3.$VC" "$G/res.zip"
+            --min-sdk-version 21 --target-sdk-version 34 --version-code "$VC" --version-name "1.4.$VC" "$G/res.zip"
           cp "$G/base.apk" "$G/unsigned.apk"
           (cd "$G/dex" && zip -q -X ../unsigned.apk classes*.dex)
           "$BT/zipalign" -p -f 4 "$G/unsigned.apk" "$G/aligned.apk"
@@ -296,18 +296,18 @@ jobs:
           PERMS=$(echo "$B" | grep -E "^uses-permission" | grep -vE "'android.permission.(INTERNET|ACCESS_NETWORK_STATE|ACCESS_WIFI_STATE|CHANGE_WIFI_MULTICAST_STATE|RECEIVE_BOOT_COMPLETED|FOREGROUND_SERVICE|FOREGROUND_SERVICE_SPECIAL_USE|POST_NOTIFICATIONS|PACKAGE_USAGE_STATS|QUERY_ALL_PACKAGES|READ_PHONE_STATE)'" || true)
           [ -z "$PERMS" ] || { echo "::error::فيه صلاحيات زيادة: $PERMS"; exit 1; }
           SZ=$(du -h A2R-Link.apk | cut -f1)
-          echo "### ✅ A2R Link 1.3.$VC — الحجم $SZ — Android 5 وأحدث — شبكة البيت بس، من غير VPN" >> "$GITHUB_STEP_SUMMARY"
+          echo "### ✅ A2R Link 1.4.$VC — الحجم $SZ — Android 5 وأحدث — شبكة البيت بس، من غير VPN" >> "$GITHUB_STEP_SUMMARY"
           echo "- توقيع الـ APK: \`$GOT\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK (Artifacts)
         uses: actions/upload-artifact@v4
         with:
-          name: A2R-Link-1.3.${{ github.run_number }}
+          name: A2R-Link-1.4.${{ github.run_number }}
           path: A2R-Link.apk
 
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.3.${{ github.run_number }}
-          name: A2R Link v1.3.${{ github.run_number }}
+          tag_name: v1.4.${{ github.run_number }}
+          name: A2R Link v1.4.${{ github.run_number }}
           files: A2R-Link.apk
