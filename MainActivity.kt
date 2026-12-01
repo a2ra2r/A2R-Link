@@ -74,7 +74,7 @@ import java.util.Calendar
 import java.util.Locale
 import java.util.concurrent.Executors
 
-const val VERSION = "1.1"
+const val VERSION = "1.3"
 const val HTTP_PORT = 47810
 const val UDP_PORT = 47811
 const val KEEP_DAYS = 62
@@ -546,6 +546,15 @@ object Perm {
         on.split(':').any { ComponentName.unflattenFromString(it) == me }
     } catch (e: Exception) { false }
 
+    // الإشعار الثابت مخفي؟ (القناة مقفولة أو إشعارات التطبيق كلها مقفولة) — الخدمة بتفضل شغالة في الحالتين
+    fun runHidden(c: Context): Boolean {
+        if (Build.VERSION.SDK_INT < 26) return false
+        return try {
+            val nm = c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val off = nm.getNotificationChannel(LinkService.RUN_CH)?.importance == NotificationManager.IMPORTANCE_NONE
+            off || !nm.areNotificationsEnabled()
+        } catch (e: Exception) { false }
+    }
     fun notif(c: Context): Boolean = Build.VERSION.SDK_INT < 33 || c.checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED
     fun battery(c: Context): Boolean = Build.VERSION.SDK_INT < 23 || (c.getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(c.packageName)
 }
@@ -753,10 +762,10 @@ class LinkService : Service() {
 
     private fun goForeground() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(NotificationChannel("run", "A2R Link شغال", NotificationManager.IMPORTANCE_MIN).apply { setShowBadge(false) })
+        ensureChannel(this)
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0))
         @Suppress("DEPRECATION")
-        val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, "run") else Notification.Builder(this).setPriority(Notification.PRIORITY_MIN)
+        val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, RUN_CH) else Notification.Builder(this).setPriority(Notification.PRIORITY_MIN)
         val n = b.setSmallIcon(resources.getIdentifier("ic_stat", "drawable", packageName))
             .setContentTitle("A2R Link شغال")
             .setContentText("بيبعت استهلاك الجهاز ده لـ A2R Home على واي فاي البيت")
@@ -766,6 +775,14 @@ class LinkService : Service() {
     }
 
     companion object {
+        // القناة دي للإشعار الثابت بس — لو اتقفلت الخدمة بتفضل شغالة (startForeground بيتنادى عادي)
+        const val RUN_CH = "run"
+        fun ensureChannel(c: Context) {
+            if (Build.VERSION.SDK_INT < 26) return
+            val nm = c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel(RUN_CH) == null)
+                nm.createNotificationChannel(NotificationChannel(RUN_CH, "A2R Link شغال", NotificationManager.IMPORTANCE_MIN).apply { setShowBadge(false) })
+        }
         fun start(c: Context) {
             val i = Intent(c, LinkService::class.java)
             try { if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i) else c.startService(i) } catch (e: Exception) {}
@@ -930,6 +947,23 @@ class MainActivity : Activity() {
 
     private fun open(i: Intent) { try { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (e: Exception) { try { startActivity(Intent(Settings.ACTION_SETTINGS)) } catch (x: Exception) {} } }
 
+    private fun openRunChannel() {
+        if (Build.VERSION.SDK_INT < 26) return
+        try { LinkService.ensureChannel(this) } catch (e: Exception) {}
+        try {
+            startActivity(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                .putExtra(Settings.EXTRA_CHANNEL_ID, LinkService.RUN_CH)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (x: Exception) { open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) }
+        }
+    }
+
     private fun permRow(box: LinearLayout, ok: Boolean, title: String, why: String, action: String?, onTap: (() -> Unit)?) {
         val row = LinearLayout(this); row.orientation = LinearLayout.VERTICAL
         row.setPadding(0, dp(6), 0, dp(6))
@@ -976,10 +1010,6 @@ class MainActivity : Activity() {
         permRow(pc, Perm.access(this), "تسهيل الاستخدام — المواقع", accHint.toString(), "افتح تسهيل الاستخدام") { open(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         if (Build.VERSION.SDK_INT >= 33 && !Perm.access(this))
             pc.addView(btn("معلومات التطبيق") { open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) })
-        if (Build.VERSION.SDK_INT >= 33)
-            permRow(pc, Perm.notif(this), "الإشعارات", "علشان إشعار «A2R Link شغال» يظهر والتطبيق يفضل شغال.", "اسمح بالإشعارات") {
-                requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 7)
-            }
         if (Build.VERSION.SDK_INT in 24..28)
             permRow(pc, Usage.mobilePerAppOk(this), "استهلاك الباقة لكل تطبيق (اختياري)",
                 "من غيرها هيبان إجمالي الباقة بس. الواي فاي مش محتاجها.", "اسمح") {
@@ -990,6 +1020,23 @@ class MainActivity : Activity() {
                 "علشان الموبايل ميقفلش التطبيق وهو مقفول الشاشة. اختار «كل التطبيقات» ← A2R Link ← «من غير قيود/مش متحسن».",
                 "افتح إعدادات البطارية") { open(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
         root.addView(pc)
+
+        // إشعار «A2R Link شغال»
+        val ncard = card()
+        ncard.addView(tv("إشعار «A2R Link شغال»", 15f, Color.WHITE, true))
+        if (Build.VERSION.SDK_INT >= 26) {
+            if (Perm.runHidden(this)) {
+                ncard.addView(tv("الإشعار مخفي ✓", 15f, OK, true))
+                ncard.addView(tv("التطبيق شغال عادي وبيبعت الاستهلاك لـ A2R Home. لو عايز ترجّعه افتح نفس الصفحة وشغّله.", 12.5f, MUTED))
+                ncard.addView(btn("إعدادات الإشعار") { openRunChannel() })
+            } else {
+                ncard.addView(tv("اقفل \"A2R Link شغال\" — التطبيق هيفضل شغال عادي", 12.5f, MUTED))
+                ncard.addView(btn("اخفي الإشعار", true) { openRunChannel() })
+            }
+        } else {
+            ncard.addView(tv("الإشعار ده مينفعش يتخفي على إصدار أندرويد ده (أندرويد 7 أو أقدم) — ده شرط علشان التطبيق يفضل شغال.", 12.5f, MUTED))
+        }
+        root.addView(ncard)
 
         // الربط
         val lc = card()
