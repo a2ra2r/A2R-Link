@@ -27,6 +27,7 @@ import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
@@ -74,7 +75,7 @@ import java.util.Calendar
 import java.util.Locale
 import java.util.concurrent.Executors
 
-const val VERSION = "1.3"
+const val VERSION = "1.4"
 const val HTTP_PORT = 47810
 const val UDP_PORT = 47811
 const val KEEP_DAYS = 62
@@ -185,6 +186,82 @@ object Pure {
         (a.address.size == 16 && a.address[0].toInt() and 0xFE == 0xFC) // IPv6 ULA
 
     fun safeEq(a: String, b: String): Boolean = MessageDigest.isEqual(a.toByteArray(), b.toByteArray())
+
+    // ---- 1.4: الحظر (القواعد جاية من A2R Home) ----
+    /** الموقع ده (أو أي حاجة تحته) محظور؟ youtube.com بيقفل m.youtube.com، بس مش notyoutube.com */
+    fun hostBlocked(host: String, domains: Collection<String>): Boolean {
+        val h = normHost(host)
+        for (d0 in domains) {
+            val d = normHost(d0.trim())
+            if (d.isEmpty()) continue
+            if (h == d || h.endsWith(".$d")) return true
+        }
+        return false
+    }
+
+    /** تطبيقات عمرنا ما نقفلها: Link نفسه، الإعدادات، التليفون والطوارئ، شاشة النظام، الشاشة الرئيسية */
+    val NEVER_APPS = setOf(
+        "com.a2r.link", "com.a2r.home", "android", "com.android.settings", "com.android.systemui", "com.android.phone", "com.android.dialer",
+        "com.google.android.dialer", "com.samsung.android.dialer", "com.android.server.telecom", "com.android.emergency", "com.google.android.apps.safetyhub",
+        "com.android.contacts", "com.samsung.android.app.contacts", "com.android.packageinstaller", "com.google.android.packageinstaller",
+        "com.android.launcher", "com.android.launcher3", "com.google.android.apps.nexuslauncher", "com.sec.android.app.launcher", "com.miui.home",
+        "com.bbk.launcher2", "com.vivo.launcher", "com.oppo.launcher", "com.realme.launcher", "com.huawei.android.launcher", "com.transsion.hilauncher",
+    )
+    private val PKG_RE = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
+    private val DOM_RE = Regex("^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9-]{2,63}$")
+
+    fun pkgOk(p: String, extraNever: Set<String> = emptySet()): Boolean = PKG_RE.matches(p) && p !in NEVER_APPS && p !in extraNever
+    fun domainOk(d: String): Boolean = d.length <= 100 && DOM_RE.matches(d)
+
+    val FB_PKGS = setOf("com.facebook.katana", "com.facebook.lite")
+    private val FB_VIDEO_WORDS = listOf("reels", "reel", "watch", "video", "videos", "ريلز", "فيديو", "الفيديو", "فيديوهات", "مقاطع ريلز")
+
+    /** فيسبوك: تبويب الفيديو/Reels متختار؟ (selected + اسمه فيه كلمة فيديو) — تجريبي وبحذر */
+    fun fbVideoTab(desc: String?, selected: Boolean): Boolean {
+        if (!selected || desc == null) return false
+        val d = desc.lowercase(Locale.ROOT)
+        return FB_VIDEO_WORDS.any { w -> d == w || d.startsWith("$w,") || d.startsWith("$w ") || d.startsWith("$w،") || d.contains(", $w") && d.length < 40 }
+    }
+
+    /** عنوان الصفحة فوق = Reels/فيديو بالظبط */
+    fun fbVideoTitle(text: String?): Boolean {
+        val t = text?.trim()?.lowercase(Locale.ROOT) ?: return false
+        return t in setOf("reels", "watch", "video", "ريلز", "فيديو", "الفيديو")
+    }
+}
+
+// ====================== 1.4: قواعد الحظر من A2R Home ======================
+object Rules {
+    @Volatile var sites: Set<String> = emptySet()
+    @Volatile var apps: Set<String> = emptySet()
+    @Volatile var fbv = false
+    @Volatile var hash = ""
+    @Volatile var at = 0L
+    @Volatile private var loaded = false
+    @Volatile var hook: (() -> Unit)? = null // SiteService بيحدّث التطبيقات اللي بيتابعها
+
+    fun load() {
+        if (loaded) return
+        loaded = true
+        apply(Cfg.readJson("rules.json"), save = false)
+    }
+
+    /** بيتحقق من القواعد ويحفظها. بيرجّع البصمة اللي اتحفظت */
+    fun apply(j: JSONObject, save: Boolean = true): String {
+        val s = LinkedHashSet<String>(); val a = LinkedHashSet<String>()
+        j.optJSONArray("sites")?.let { for (i in 0 until minOf(it.length(), 500)) { val d = Pure.normHost(it.optString(i).trim()); if (Pure.domainOk(d)) s.add(d) } }
+        j.optJSONArray("apps")?.let { for (i in 0 until minOf(it.length(), 300)) { val p = it.optString(i).trim(); if (Pure.pkgOk(p)) a.add(p) } }
+        sites = s; apps = a; fbv = j.optBoolean("fbv", false); hash = j.optString("h", ""); at = j.optLong("at", System.currentTimeMillis())
+        if (save) {
+            val o = JSONObject().put("sites", JSONArray(s.toList())).put("apps", JSONArray(a.toList())).put("fbv", fbv).put("h", hash).put("at", at)
+            Cfg.writeJson("rules.json", o)
+            hook?.invoke(); Ui.changed()
+        }
+        return hash
+    }
+
+    val empty: Boolean get() = sites.isEmpty() && apps.isEmpty() && !fbv
+    fun json(): JSONObject = JSONObject().put("h", hash).put("sites", sites.size).put("apps", apps.size).put("fbv", fbv).put("at", at)
 }
 
 // ====================== الإعدادات والملفات ======================
@@ -527,6 +604,7 @@ object Usage {
             .put("perm", JSONObject().put("usage", Perm.usage(c)).put("access", Perm.access(c)).put("mobileApps", mobilePerAppOk(c)))
             .put("days", dayArr).put("apps", apps)
             .put("sites", Sites.since(sitesSince))
+            .put("rules_h", run { Rules.load(); Rules.hash })
     }
 }
 
@@ -664,6 +742,12 @@ object Server {
                 lastPull = System.currentTimeMillis(); lastPuller = k.inetAddress.hostAddress ?: ""
                 send(o, 200, Usage.report(c, days, since))
             }
+            path == "/rules" && method == "POST" -> {
+                val j = try { JSONObject(String(body, Charsets.UTF_8)) } catch (e: Exception) { null }
+                if (j == null) send(o, 400, JSONObject().put("error", "bad_json"))
+                else { Rules.load(); val h = Rules.apply(j); send(o, 200, JSONObject().put("ok", true).put("h", h).put("access", Perm.access(c))) }
+            }
+            path == "/rules" -> { Rules.load(); send(o, 200, Rules.json().put("access", Perm.access(c))) }
             path == "/unpair" && method == "POST" -> { Cfg.removeToken(headers["x-a2r-token"] ?: ""); send(o, 200, JSONObject().put("ok", true)) }
             else -> send(o, 404, JSONObject().put("error", "no_route"))
         }
@@ -797,22 +881,75 @@ class BootReceiver : BroadcastReceiver() {
 // ====================== المواقع: قراءة شريط العنوان في المتصفحات بس ======================
 class SiteService : AccessibilityService() {
     private var lastRun = 0L
+    private val h = Handler(Looper.getMainLooper())
+    private var lastAct = 0L          // آخر مرة قفلنا حاجة (علشان ميبقاش فيه لفّ)
+    private var lastActKey = ""
+    private var lastFb = 0L
+    private var launchers: Set<String> = emptySet()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         Cfg.init(this)
         Cfg.p.edit().putLong("acc_on", System.currentTimeMillis()).apply()
+        Rules.load()
+        launchers = try {
+            packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0).mapNotNull { it.activityInfo?.packageName }.toSet()
+        } catch (x: Exception) { emptySet() }
+        Rules.hook = { h.post { watchPackages() } }
+        watchPackages()
         LinkService.start(this)
         Ui.changed()
     }
 
+    /** 1.4: المتصفحات زي الأول + التطبيقات المحظورة + فيسبوك (لو فيديوهات فيسبوك متحظرة). من غير قواعد = المتصفحات بس زي 1.3 */
+    private fun watchPackages() {
+        try {
+            val want = LinkedHashSet<String>(Browsers.IDS.keys)
+            for (p in Rules.apps) if (Pure.pkgOk(p, launchers)) want.add(p)
+            if (Rules.fbv) want.addAll(Pure.FB_PKGS)
+            val i = serviceInfo ?: return
+            val cur = i.packageNames?.toSet()
+            if (cur == want) return
+            i.packageNames = want.toTypedArray()
+            serviceInfo = i
+        } catch (x: Exception) {}
+    }
+
     override fun onInterrupt() {}
 
-    override fun onUnbind(intent: Intent?): Boolean { Sites.flush(); Ui.changed(); return super.onUnbind(intent) }
+    override fun onUnbind(intent: Intent?): Boolean { Rules.hook = null; Sites.flush(); Ui.changed(); return super.onUnbind(intent) }
+
+    private fun say(t: String) { try { Toast.makeText(this, t, Toast.LENGTH_SHORT).show() } catch (x: Exception) {} }
+
+    /** نفس الحاجة اتقفلت من أقل من ثانية ونص → منعملش تاني (علشان ميحصلش لفّ) */
+    private fun cool(key: String, now: Long, ms: Long = 1500): Boolean {
+        if (key == lastActKey && now - lastAct < ms) return true
+        lastActKey = key; lastAct = now; return false
+    }
 
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {
         val pkg = e?.packageName?.toString() ?: return
         val now = System.currentTimeMillis()
+        // 1) تطبيق محظور: أول ما يبان → الشاشة الرئيسية
+        if (pkg in Rules.apps && Pure.pkgOk(pkg, launchers)) {
+            if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || now - lastAct > 2500) {
+                if (!cool("app:$pkg", now, 800)) { performGlobalAction(GLOBAL_ACTION_HOME); say("التطبيق ده مقفول من A2R Home") }
+            }
+            return
+        }
+        // 2) فيديوهات فيسبوك (تجريبي)
+        if (pkg in Pure.FB_PKGS) {
+            if (!Rules.fbv || now - lastFb < 1000) return
+            lastFb = now
+            val root = try { rootInActiveWindow } catch (x: Exception) { null } ?: return
+            try {
+                if (root.packageName?.toString() == pkg && fbOnVideo(root) && !cool("fb", now, 2000)) {
+                    performGlobalAction(GLOBAL_ACTION_BACK); say("فيديوهات فيسبوك مقفولة")
+                }
+            } catch (x: Exception) {
+            } finally { @Suppress("DEPRECATION") try { root.recycle() } catch (x: Exception) {} }
+            return
+        }
         if (now - lastRun < 700) return
         lastRun = now
         val root = try { rootInActiveWindow } catch (x: Exception) { null } ?: return
@@ -821,10 +958,48 @@ class SiteService : AccessibilityService() {
             val text = Browsers.readAddress(root, pkg) ?: return
             val r = Pure.parseAddress(text) ?: return
             Sites.see(r.first, r.second, Browsers.name(pkg), now)
+            // 3) موقع محظور في المتصفح: رجوع، ولو لسه هو → الشاشة الرئيسية
+            if (Pure.hostBlocked(r.first, Rules.sites) && !cool("site:${r.first}", now)) {
+                performGlobalAction(GLOBAL_ACTION_BACK); say("الموقع ده مقفول من A2R Home")
+                val host = r.first
+                h.postDelayed({ stillOn(pkg, host) }, 900)
+            }
         } catch (x: Exception) {
         } finally {
             @Suppress("DEPRECATION") try { root.recycle() } catch (x: Exception) {}
         }
+    }
+
+    private fun stillOn(pkg: String, host: String) {
+        val root = try { rootInActiveWindow } catch (x: Exception) { null } ?: return
+        try {
+            if (root.packageName?.toString() != pkg) return
+            val t = Browsers.readAddress(root, pkg) ?: return
+            val r = Pure.parseAddress(t) ?: return
+            if (Pure.hostBlocked(r.first, Rules.sites)) { performGlobalAction(GLOBAL_ACTION_HOME); lastActKey = "site:$host"; lastAct = System.currentTimeMillis() }
+        } catch (x: Exception) {
+        } finally { @Suppress("DEPRECATION") try { root.recycle() } catch (x: Exception) {} }
+    }
+
+    /** تجريبي: تبويب Reels/الفيديو متختار، أو عنوان الصفحة فوق «Reels/فيديو» */
+    private fun fbOnVideo(root: AccessibilityNodeInfo): Boolean {
+        val scr = Rect(); root.getBoundsInScreen(scr)
+        val top = scr.top + (scr.height() * 0.18).toInt()
+        val q = ArrayDeque<AccessibilityNodeInfo>(); q.add(root)
+        var seen = 0
+        while (q.isNotEmpty() && seen < 500) {
+            val n = q.removeFirst(); seen++
+            val desc = n.contentDescription?.toString() ?: n.text?.toString()
+            if (Pure.fbVideoTab(desc, n.isSelected)) return true
+            val id = (n.viewIdResourceName ?: "").lowercase(Locale.ROOT)
+            if (id.contains("reels_viewer") || id.contains("reel_viewer")) return true
+            if (n.text != null && Pure.fbVideoTitle(n.text?.toString())) {
+                val b = Rect(); n.getBoundsInScreen(b)
+                if (b.bottom in 1..top) return true
+            }
+            for (k in 0 until n.childCount) { val ch = try { n.getChild(k) } catch (x: Exception) { null }; if (ch != null) q.add(ch) }
+        }
+        return false
     }
 }
 
@@ -1004,7 +1179,7 @@ class MainActivity : Activity() {
         permRow(pc, Perm.usage(this), "الوصول لبيانات الاستخدام",
             "علشان يعرف كل تطبيق استهلك كام ووقت الشاشة. افتح الصفحة واختار A2R Link وفعّل «السماح».",
             "افتح إعدادات بيانات الاستخدام") { open(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }
-        val accHint = StringBuilder("علشان يعرف المواقع اللي اتفتحت في المتصفح (كروم، سامسونج، فايرفوكس…). بيقرا شريط العنوان بس في المتصفحات، ومش بيقرا أي حاجة تانية.")
+        val accHint = StringBuilder("علشان يعرف المواقع اللي اتفتحت في المتصفح (كروم، سامسونج، فايرفوكس…). بيقرا شريط العنوان بس في المتصفحات، ومش بيقرا أي حاجة تانية. ولو A2R Home حظر موقع أو تطبيق على الجهاز ده، هي دي اللي بتقفله.")
         accHint.append("\nافتح «تسهيل الاستخدام» ← «التطبيقات المثبّتة» (أو «الخدمات») ← A2R Link ← شغّل.")
         if (Build.VERSION.SDK_INT >= 33) accHint.append("\nلو الاختيار رمادي ومكتوب «إعداد محظور/مقيّد»: دوس «معلومات التطبيق» تحت ← النقط التلاتة فوق ← «السماح بالإعدادات المقيّدة»، وارجع فعّله.")
         permRow(pc, Perm.access(this), "تسهيل الاستخدام — المواقع", accHint.toString(), "افتح تسهيل الاستخدام") { open(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
@@ -1037,6 +1212,19 @@ class MainActivity : Activity() {
             ncard.addView(tv("الإشعار ده مينفعش يتخفي على إصدار أندرويد ده (أندرويد 7 أو أقدم) — ده شرط علشان التطبيق يفضل شغال.", 12.5f, MUTED))
         }
         root.addView(ncard)
+
+        // 1.4: الحظر اللي A2R Home حاطه على الجهاز ده
+        Rules.load()
+        val bc = card()
+        bc.addView(tv("الحظر من A2R Home", 15f, Color.WHITE, true))
+        if (Rules.empty) bc.addView(tv("مفيش مواقع أو تطبيقات محظورة على الجهاز ده.", 12.5f, MUTED))
+        else {
+            bc.addView(tv("${Rules.sites.size} موقع • ${Rules.apps.size} تطبيق" + (if (Rules.fbv) " • فيديوهات فيسبوك (تجريبي)" else ""), 14f, GOLD, true))
+            if (Rules.at > 0) bc.addView(tv("آخر تحديث: " + android.text.format.DateFormat.format("dd/MM HH:mm", Rules.at), 12.5f, MUTED))
+            if (!Perm.access(this)) bc.addView(tv("✗ الحظر مش شغال: لازم «تسهيل الاستخدام — المواقع» يبقى مفعّل (فوق)", 13f, BAD, true))
+        }
+        bc.addView(tv("القايمة بتتغير من A2R Home بس.", 12f, MUTED))
+        root.addView(bc)
 
         // الربط
         val lc = card()
@@ -1097,7 +1285,7 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(rc: Int, p: Array<out String>, g: IntArray) { build() }
 }
 
-/* A2R-ASSETS-BEGIN sha256=72d7717254ebc9f3b5f738a5f9f71716f212ca249e5c6cf4a54d8309137ac440 bytes=290685
+/* A2R-ASSETS-BEGIN sha256=5f35190c72cd111a156688ede6002f8237aba9be97bacdab3d87861a5e296503 bytes=290731
    (الأيقونة وإعدادات تسهيل الاستخدام — ملف build.yml بيفكّهم وقت البناء. متعدّلش السطور دي)
 UEsDBBQAAAAAAAAAIVwRIqbsMg8AADIPAAAYAAAAcmVzL2RyYXdhYmxlL2ljX3N0YXQucG5niVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAO
 +UlEQVR4nO2caYxkVRXHf1XVPb1N9zQIDotiIIBC4oYSQ1iCgLKKBsQlARcUJS4fRGJUEs0oEQKCKANuYVNUHAwgBlAQkaAYEVFARHHEYWZwRGeYmZ5eprs2
@@ -4295,38 +4483,39 @@ rcPbth2Kc5usqyey+2VhANsl+gkAsGTJGStEJXgmA1cx8HRB4gR1OGS0H6iRglRGQxxHp2GK2WNRQRt9
 wgaAnsrgSwh8BpFYZPb6j/fyB6LJYUliovg3a3RyODMKxcnnKC4BxLtAE6ntGMEMlnKSQfcQ6BaAfyhYbLFs9sZ5wEb8skCcbu5/GSDrNJGNk2vxxsqVZywO
 gmC99HA2MZ/DRGcQ88kAnQBghAzmiBzHf0vs0KZyYE9oSsbFatOkwwDvZqJHiPkeJrpTCNzls3//zp33HMhGOO4Dmw28+aUnetv9LwN0dwIY11ApzyKyobJo
 0eHlvo/VkngNEdYAWA3QSgBLGFhEjFEG94Oon8AVgKrJOLjNoA6YGwRqMOEQAZMA9gO8E8AEM7YLpu1BgInJyZE9wJaOI7/a8gUAm01n/n9djvv/AcNbFsjE
-mXRbAAAAAElFTkSuQmCCUEsDBBQAAAAIAAAAIVx18RJ5TwEAABECAAAWAAAAcmVzL3ZhbHVlcy9zdHJpbmdzLnhtbHVRQU7CUBDdc4pJV7oQ1JWLAnHnwpUX
-MFi+hght0oJxCdhWbNyYeAOiLU0NaYox3GRmy0l8v6CiiV38PzP/zXvzOmbzttelG+V6HceuGwfVfYOUbTntjn1VNwb9y70jo9momK7ynIFrKa9RIXym13eB
-ILvVU3WjZVnnbeVZRuP48IxOO/Y1cSKRjDnnmHjBuUT8QRyLz0sJZYIoJBlJVNYk4JTfZcRvHHOKVi5oR+7QNcHTI3EBVMAF0pAzFACNwZiDYQJcoTEvKMzL
-V55CINHSOkm0uIxWw9ddgriPaUrxCG2ZPImPEUAdbCYB4ZiXhEsHqdzrMALLcp34MiRt8sTpqZJPHqj0E22mWruEe06rhKkXv37FVAO0zYxnBNcYBciZFvH1
-e/Kl9QcKHR8WQ7Tk+qyatfUG/ltHt3Whulv7WA2fvx3ihscfBrO2td1PUEsDBBQAAAAIAAAAIVzcyZ1O4wEAAFUEAAAYAAAAcmVzL3htbC9zaXRlX3NlcnZp
-Y2UueG1shZTBbtswDIbveYrA51XObkXQtAOCdchhPXTZdixoibaJSKIhyU4y9OEnOUlrbUNmwJD58Zf4ixJ893Awej6g88R2VXwUi2KOVrIi26yKPtQ3t8XD
-/ewOpETvqSJN4Xjj0Q0kcR7nWr8EqxyTWhVtCN2yLL1s0YAXZy4kmxK6XenQl2dWzObxOQdLhV466sJo4ZMPLhYvY8WXlMilvjcG3PF/sszu5wFt2B479Ksi
-xOEnWcX7bwECrluwDarXd7xmG6J8mvhBuN/i4cKuVHpEVBXIXSq2Kupz9AUtOrrm8FFDE83VcXjGjl1IJTfKvyaysVL3Cp84bEzKgR3TPl9Pgn3G2BIc8o3E
-Lbsec63lQDVJSA3fkkHuo+x2schVXbQODT6BSY2Lh/h+oK1jgx8SOn2KCgNMY4XDNIzm4qGNxKN8Wwe6TvjK8T7ep6vJ0/rsGmH4F2kNoiaHNR/+xV7+FqOl
-P6Qsez+WNCQde66DQGMOI+IOHYiprxMxZEnY2LUBJ7Q5TaocDJhN2tGe3vxP+EADaEUZU73cpbfhaDHeCby0YcweY4CHbIIh0WiuQE/hpXVT9n399bQg2aBH
-0suLQKAdSdvDHnNDLR4DdBmSrDm2KmPBgfXp1yG6llOXi3l5P/sNUEsBAhQDFAAAAAAAAAAhXBEipuwyDwAAMg8AABgAAAAAAAAAAAAAAIABAAAAAHJlcy9k
-cmF3YWJsZS9pY19zdGF0LnBuZ1BLAQIUAxQAAAAIAAAAIVxT2pU9mgAAAAsBAAAlAAAAAAAAAAAAAACAAWgPAAByZXMvbWlwbWFwLWFueWRwaS12MjYvaWNf
-bGF1bmNoZXIueG1sUEsBAhQDFAAAAAgAAAAhXFPalT2aAAAACwEAACsAAAAAAAAAAAAAAIABRRAAAHJlcy9taXBtYXAtYW55ZHBpLXYyNi9pY19sYXVuY2hl
-cl9yb3VuZC54bWxQSwECFAMUAAAAAAAAACFcCvu1j1sZAABbGQAAHwAAAAAAAAAAAAAAgAEoEQAAcmVzL21pcG1hcC1oZHBpL2ljX2xhdW5jaGVyLnBuZ1BL
-AQIUAxQAAAAAAAAAIVz94NCxGCIAABgiAAAqAAAAAAAAAAAAAACAAcAqAAByZXMvbWlwbWFwLWhkcGkvaWNfbGF1bmNoZXJfYmFja2dyb3VuZC5wbmdQSwEC
-FAMUAAAAAAAAACFc63LP3wgjAAAIIwAAKgAAAAAAAAAAAAAAgAEgTQAAcmVzL21pcG1hcC1oZHBpL2ljX2xhdW5jaGVyX2ZvcmVncm91bmQucG5nUEsBAhQD
-FAAAAAAAAAAhXBQZN/mQGwAAkBsAACUAAAAAAAAAAAAAAIABcHAAAHJlcy9taXBtYXAtaGRwaS9pY19sYXVuY2hlcl9yb3VuZC5wbmdQSwECFAMUAAAAAAAA
-ACFcNN6dAQEOAAABDgAAHwAAAAAAAAAAAAAAgAFDjAAAcmVzL21pcG1hcC1tZHBpL2ljX2xhdW5jaGVyLnBuZ1BLAQIUAxQAAAAAAAAAIVxpcpxbQhMAAEIT
-AAAqAAAAAAAAAAAAAACAAYGaAAByZXMvbWlwbWFwLW1kcGkvaWNfbGF1bmNoZXJfYmFja2dyb3VuZC5wbmdQSwECFAMUAAAAAAAAACFcZPWG9LoTAAC6EwAA
-KgAAAAAAAAAAAAAAgAELrgAAcmVzL21pcG1hcC1tZHBpL2ljX2xhdW5jaGVyX2ZvcmVncm91bmQucG5nUEsBAhQDFAAAAAAAAAAhXOLx5qKzDwAAsw8AACUA
-AAAAAAAAAAAAAIABDcIAAHJlcy9taXBtYXAtbWRwaS9pY19sYXVuY2hlcl9yb3VuZC5wbmdQSwECFAMUAAAAAAAAACFcrEF8O14nAABeJwAAIAAAAAAAAAAA
-AAAAgAED0gAAcmVzL21pcG1hcC14aGRwaS9pY19sYXVuY2hlci5wbmdQSwECFAMUAAAAAAAAACFcGJDaIOswAADrMAAAKwAAAAAAAAAAAAAAgAGf+QAAcmVz
-L21pcG1hcC14aGRwaS9pY19sYXVuY2hlcl9iYWNrZ3JvdW5kLnBuZ1BLAQIUAxQAAAAAAAAAIVwOxUPhtjMAALYzAAArAAAAAAAAAAAAAACAAdMqAQByZXMv
-bWlwbWFwLXhoZHBpL2ljX2xhdW5jaGVyX2ZvcmVncm91bmQucG5nUEsBAhQDFAAAAAAAAAAhXKUCeW+7KQAAuykAACYAAAAAAAAAAAAAAIAB0l4BAHJlcy9t
-aXBtYXAteGhkcGkvaWNfbGF1bmNoZXJfcm91bmQucG5nUEsBAhQDFAAAAAAAAAAhXJLNT/n4RQAA+EUAACEAAAAAAAAAAAAAAIAB0YgBAHJlcy9taXBtYXAt
-eHhoZHBpL2ljX2xhdW5jaGVyLnBuZ1BLAQIUAxQAAAAAAAAAIVwnRDyubkYAAG5GAAAsAAAAAAAAAAAAAACAAQjPAQByZXMvbWlwbWFwLXh4aGRwaS9pY19s
-YXVuY2hlcl9iYWNrZ3JvdW5kLnBuZ1BLAQIUAxQAAAAAAAAAIVwKw50SdlwAAHZcAAAsAAAAAAAAAAAAAACAAcAVAgByZXMvbWlwbWFwLXh4aGRwaS9pY19s
-YXVuY2hlcl9mb3JlZ3JvdW5kLnBuZ1BLAQIUAxQAAAAAAAAAIVyoqD91R0kAAEdJAAAnAAAAAAAAAAAAAACAAYByAgByZXMvbWlwbWFwLXh4aGRwaS9pY19s
-YXVuY2hlcl9yb3VuZC5wbmdQSwECFAMUAAAAAAAAACFcxV2zUQ9nAAAPZwAAIgAAAAAAAAAAAAAAgAEMvAIAcmVzL21pcG1hcC14eHhoZHBpL2ljX2xhdW5j
-aGVyLnBuZ1BLAQIUAxQAAAAAAAAAIVy7FCvGNVoAADVaAAAtAAAAAAAAAAAAAACAAVsjAwByZXMvbWlwbWFwLXh4eGhkcGkvaWNfbGF1bmNoZXJfYmFja2dy
-b3VuZC5wbmdQSwECFAMUAAAAAAAAACFcZ8W0AA55AAAOeQAALQAAAAAAAAAAAAAAgAHbfQMAcmVzL21pcG1hcC14eHhoZHBpL2ljX2xhdW5jaGVyX2ZvcmVn
-cm91bmQucG5nUEsBAhQDFAAAAAAAAAAhXDLaiG8tbAAALWwAACgAAAAAAAAAAAAAAIABNPcDAHJlcy9taXBtYXAteHh4aGRwaS9pY19sYXVuY2hlcl9yb3Vu
-ZC5wbmdQSwECFAMUAAAACAAAACFcdfESeU8BAAARAgAAFgAAAAAAAAAAAAAAgAGnYwQAcmVzL3ZhbHVlcy9zdHJpbmdzLnhtbFBLAQIUAxQAAAAIAAAAIVzc
-yZ1O4wEAAFUEAAAYAAAAAAAAAAAAAACAASplBAByZXMveG1sL3NpdGVfc2VydmljZS54bWxQSwUGAAAAABkAGQAkCAAAQ2cEAAAA
+mXRbAAAAAElFTkSuQmCCUEsDBBQAAAAIAAAAIVz3eUFZfQEAAHICAAAWAAAAcmVzL3ZhbHVlcy9zdHJpbmdzLnhtbHVSTU/CQBC98ysmPelBUE8eCsSbB0/+
+AYNlNURoEwrGIx+lYOPFxH9glNpASAWC/JOZK7/Et1uiRGMP3Z3ZN++9mV27fN+o051q+jXPLVpH+UOLlOt41Zp7U7TareuDE6tcytlN5XvtpqP8Uo7w2X6r
+CQS5lYYqWhXHuawq37FKp8cXdF5zb4ljiaTHKY+JF5xKxCvisQS8llBG2IUkXYlMTgac8FK6POUxJyjlOe1JH1UjHD0Sz4Ea8BxhyBMkAB2DMQXDCLi5xrwi
+MTOn/AKBWEvrINbi0t103vYJ4gHcGPEIZRN5kgAWQD3YOgFhj9eERW8SGeptBJZ1FgTSId3kmddQhk8eyPQTbV1lXaJ7TvK6tg/nWjAbCBwH30pYMy1TkvBq
+OzQzBI0JNN0S8ZTjjHcBSJ/fCZlPNDbEeMEU/rFkwBN9zh/EMxnCy4AXxkXWjB5TRGbkExBqNcwwhI1U//N2Ibvi/+67XrlS9Z0L33SefzX2w2AXdp7PF1BL
+AwQUAAAACAAAACFc3MmdTuMBAABVBAAAGAAAAHJlcy94bWwvc2l0ZV9zZXJ2aWNlLnhtbIWUwW7bMAyG73mKwOdVzm5F0LQDgnXIYT102XYsaIm2iUiiIclO
+MvThJzlJa21DZsCQ+fGX+IsSfPdwMHo+oPPEdlV8FItijlayItusij7UN7fFw/3sDqRE76kiTeF449ENJHEe51q/BKsck1oVbQjdsiy9bNGAF2cuJJsSul3p
+0JdnVszm8TkHS4VeOurCaOGTDy4WL2PFl5TIpb43Btzxf7LM7ucBbdgeO/SrIsThJ1nF+28BAq5bsA2q13e8ZhuifJr4Qbjf4uHCrlR6RFQVyF0qtirqc/QF
+LTq65vBRQxPN1XF4xo5dSCU3yr8msrFS9wqfOGxMyoEd0z5fT4J9xtgSHPKNxC27HnOt5UA1SUgN35JB7qPsdrHIVV20Dg0+gUmNi4f4fqCtY4MfEjp9igoD
+TGOFwzSM5uKhjcSjfFsHuk74yvE+3qerydP67Bph+BdpDaImhzUf/sVe/hajpT+kLHs/ljQkHXuug0BjDiPiDh2Iqa8TMWRJ2Ni1ASe0OU2qHAyYTdrRnt78
+T/hAA2hFGVO93KW34Wgx3gm8tGHMHmOAh2yCIdForkBP4aV1U/Z9/fW0INmgR9LLi0CgHUnbwx5zQy0eA3QZkqw5tipjwYH16dchupZTl4t5eT/7DVBLAQIU
+AxQAAAAAAAAAIVwRIqbsMg8AADIPAAAYAAAAAAAAAAAAAACAAQAAAAByZXMvZHJhd2FibGUvaWNfc3RhdC5wbmdQSwECFAMUAAAACAAAACFcU9qVPZoAAAAL
+AQAAJQAAAAAAAAAAAAAAgAFoDwAAcmVzL21pcG1hcC1hbnlkcGktdjI2L2ljX2xhdW5jaGVyLnhtbFBLAQIUAxQAAAAIAAAAIVxT2pU9mgAAAAsBAAArAAAA
+AAAAAAAAAACAAUUQAAByZXMvbWlwbWFwLWFueWRwaS12MjYvaWNfbGF1bmNoZXJfcm91bmQueG1sUEsBAhQDFAAAAAAAAAAhXAr7tY9bGQAAWxkAAB8AAAAA
+AAAAAAAAAIABKBEAAHJlcy9taXBtYXAtaGRwaS9pY19sYXVuY2hlci5wbmdQSwECFAMUAAAAAAAAACFc/eDQsRgiAAAYIgAAKgAAAAAAAAAAAAAAgAHAKgAA
+cmVzL21pcG1hcC1oZHBpL2ljX2xhdW5jaGVyX2JhY2tncm91bmQucG5nUEsBAhQDFAAAAAAAAAAhXOtyz98IIwAACCMAACoAAAAAAAAAAAAAAIABIE0AAHJl
+cy9taXBtYXAtaGRwaS9pY19sYXVuY2hlcl9mb3JlZ3JvdW5kLnBuZ1BLAQIUAxQAAAAAAAAAIVwUGTf5kBsAAJAbAAAlAAAAAAAAAAAAAACAAXBwAAByZXMv
+bWlwbWFwLWhkcGkvaWNfbGF1bmNoZXJfcm91bmQucG5nUEsBAhQDFAAAAAAAAAAhXDTenQEBDgAAAQ4AAB8AAAAAAAAAAAAAAIABQ4wAAHJlcy9taXBtYXAt
+bWRwaS9pY19sYXVuY2hlci5wbmdQSwECFAMUAAAAAAAAACFcaXKcW0ITAABCEwAAKgAAAAAAAAAAAAAAgAGBmgAAcmVzL21pcG1hcC1tZHBpL2ljX2xhdW5j
+aGVyX2JhY2tncm91bmQucG5nUEsBAhQDFAAAAAAAAAAhXGT1hvS6EwAAuhMAACoAAAAAAAAAAAAAAIABC64AAHJlcy9taXBtYXAtbWRwaS9pY19sYXVuY2hl
+cl9mb3JlZ3JvdW5kLnBuZ1BLAQIUAxQAAAAAAAAAIVzi8eaisw8AALMPAAAlAAAAAAAAAAAAAACAAQ3CAAByZXMvbWlwbWFwLW1kcGkvaWNfbGF1bmNoZXJf
+cm91bmQucG5nUEsBAhQDFAAAAAAAAAAhXKxBfDteJwAAXicAACAAAAAAAAAAAAAAAIABA9IAAHJlcy9taXBtYXAteGhkcGkvaWNfbGF1bmNoZXIucG5nUEsB
+AhQDFAAAAAAAAAAhXBiQ2iDrMAAA6zAAACsAAAAAAAAAAAAAAIABn/kAAHJlcy9taXBtYXAteGhkcGkvaWNfbGF1bmNoZXJfYmFja2dyb3VuZC5wbmdQSwEC
+FAMUAAAAAAAAACFcDsVD4bYzAAC2MwAAKwAAAAAAAAAAAAAAgAHTKgEAcmVzL21pcG1hcC14aGRwaS9pY19sYXVuY2hlcl9mb3JlZ3JvdW5kLnBuZ1BLAQIU
+AxQAAAAAAAAAIVylAnlvuykAALspAAAmAAAAAAAAAAAAAACAAdJeAQByZXMvbWlwbWFwLXhoZHBpL2ljX2xhdW5jaGVyX3JvdW5kLnBuZ1BLAQIUAxQAAAAA
+AAAAIVySzU/5+EUAAPhFAAAhAAAAAAAAAAAAAACAAdGIAQByZXMvbWlwbWFwLXh4aGRwaS9pY19sYXVuY2hlci5wbmdQSwECFAMUAAAAAAAAACFcJ0Q8rm5G
+AABuRgAALAAAAAAAAAAAAAAAgAEIzwEAcmVzL21pcG1hcC14eGhkcGkvaWNfbGF1bmNoZXJfYmFja2dyb3VuZC5wbmdQSwECFAMUAAAAAAAAACFcCsOdEnZc
+AAB2XAAALAAAAAAAAAAAAAAAgAHAFQIAcmVzL21pcG1hcC14eGhkcGkvaWNfbGF1bmNoZXJfZm9yZWdyb3VuZC5wbmdQSwECFAMUAAAAAAAAACFcqKg/dUdJ
+AABHSQAAJwAAAAAAAAAAAAAAgAGAcgIAcmVzL21pcG1hcC14eGhkcGkvaWNfbGF1bmNoZXJfcm91bmQucG5nUEsBAhQDFAAAAAAAAAAhXMVds1EPZwAAD2cA
+ACIAAAAAAAAAAAAAAIABDLwCAHJlcy9taXBtYXAteHh4aGRwaS9pY19sYXVuY2hlci5wbmdQSwECFAMUAAAAAAAAACFcuxQrxjVaAAA1WgAALQAAAAAAAAAA
+AAAAgAFbIwMAcmVzL21pcG1hcC14eHhoZHBpL2ljX2xhdW5jaGVyX2JhY2tncm91bmQucG5nUEsBAhQDFAAAAAAAAAAhXGfFtAAOeQAADnkAAC0AAAAAAAAA
+AAAAAIAB230DAHJlcy9taXBtYXAteHh4aGRwaS9pY19sYXVuY2hlcl9mb3JlZ3JvdW5kLnBuZ1BLAQIUAxQAAAAAAAAAIVwy2ohvLWwAAC1sAAAoAAAAAAAA
+AAAAAACAATT3AwByZXMvbWlwbWFwLXh4eGhkcGkvaWNfbGF1bmNoZXJfcm91bmQucG5nUEsBAhQDFAAAAAgAAAAhXPd5QVl9AQAAcgIAABYAAAAAAAAAAAAA
+AIABp2MEAHJlcy92YWx1ZXMvc3RyaW5ncy54bWxQSwECFAMUAAAACAAAACFc3MmdTuMBAABVBAAAGAAAAAAAAAAAAAAAgAFYZQQAcmVzL3htbC9zaXRlX3Nl
+cnZpY2UueG1sUEsFBgAAAAAZABkAJAgAAHFnBAAAAA==
 A2R-ASSETS-END */
