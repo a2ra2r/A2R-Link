@@ -1625,34 +1625,102 @@ class MainActivity : Activity() {
         row.setPadding(0, dp(6), 0, dp(6))
         row.addView(tv((if (ok) "✓  " else "✗  ") + title, 15f, if (ok) OK else BAD, true))
         row.addView(tv(why, 12.5f, MUTED))
-        if (!ok && action != null && onTap != null) row.addView(btn(action, true, onTap))
+        if (!ok && action != null && onTap != null) row.addView(permBtn(action, onTap))
         box.addView(row)
     }
 
+    // 1.5.2: الكارت بتاع كود الربط يظهر في الشاشة بس لحد أول ربط مع A2R Home — بعد كده من ⋮
+    private fun showLinkCard(): Boolean = Cfg.tokens().length() == 0
+
     private fun build() {
         root.removeAllViews()
-        // العنوان
+        // العنوان + ⋮
+        val top = LinearLayout(this); top.orientation = LinearLayout.HORIZONTAL; top.gravity = Gravity.CENTER_VERTICAL
         val head = LinearLayout(this); head.orientation = LinearLayout.VERTICAL; head.gravity = Gravity.CENTER_HORIZONTAL
+        head.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         head.addView(tv("A2R Link", 26f, GOLD, true, true))
+        if (Cfg.named) head.addView(tv(Cfg.name, 17f, Color.WHITE, true, true))
         head.addView(tv("v$VERSION — الجهاز ده بيبعت استهلاكه لـ A2R Home على واي فاي البيت بس", 12.5f, MUTED, center = true))
-        root.addView(head)
-
-        // اسم الجهاز
-        val nc = card()
-        nc.addView(tv("اسم الجهاز (هيظهر بيه في A2R Home)", 14f, Color.WHITE, true))
-        val e = EditText(this).apply {
-            setText(if (Cfg.named) Cfg.name else ""); hint = "مثلاً: موبايل ماما"; setHintTextColor(0x80FFFFFF.toInt())
-            setTextColor(Color.WHITE); inputType = InputType.TYPE_CLASS_TEXT; textDirection = View.TEXT_DIRECTION_RTL
-            background = GradientDrawable().apply { setColor(SURF2); cornerRadius = dp(14).toFloat() }
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+        val more = TextView(this).apply {
+            text = "⋮"; textSize = 26f; setTextColor(GOLD); typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(48))
+            setOnClickListener { v -> showMenu(v) }
         }
-        nameEdit = e
-        nc.addView(e)
-        nc.addView(btn("حفظ الاسم", true) {
-            val v = e.text.toString().trim()
-            if (v.isEmpty()) toast("اكتب اسم للجهاز") else { Cfg.name = v; toast("اتحفظ ✓"); build() }
-        })
-        root.addView(nc)
+        // RTL: أول ابن يمين → العنوان يمين والنقط شمال
+        val spacer = View(this); spacer.layoutParams = LinearLayout.LayoutParams(dp(44), 1)
+        top.addView(spacer); top.addView(head); top.addView(more)
+        root.addView(top)
+
+        // اسم الجهاز — يظهر أول مرة بس لحد ما يتسمى، بعد كده من ⋮ «تغيير الاسم»
+        nameEdit = null
+        if (!Cfg.named) {
+            val nc = card()
+            nc.addView(tv("اسم الجهاز (هيظهر بيه في A2R Home)", 14f, Color.WHITE, true))
+            val e = nameField("")
+            nameEdit = e
+            nc.addView(e)
+            nc.addView(btn("حفظ الاسم", true) {
+                val v = e.text.toString().trim()
+                if (v.isEmpty()) toast("اكتب اسم للجهاز") else { Cfg.name = v; toast("اتحفظ ✓"); build() }
+            })
+            root.addView(nc)
+        }
+
+        // 1.5: نقل الملفات بين أجهزة A2R
+        val xc = card()
+        // 1.5.2: شكل مميز لنقل الملفات (مختلف عن أزرار الصلاحيات)
+        xc.background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xFF2A2412.toInt(), SURF)).apply { cornerRadius = dp(18).toFloat(); setStroke(dp(2), GOLD) }
+        xc.setPadding(dp(14), dp(14), dp(14), dp(14))
+        xc.addView(tv("⇅  نقل الملفات", 18f, GOLD, true))
+        val off = Xfer.pending()
+        if (off != null) {
+            val oc = LinearLayout(this); oc.orientation = LinearLayout.VERTICAL
+            oc.background = GradientDrawable().apply { setColor(SURF2); cornerRadius = dp(14).toFloat(); setStroke(dp(1), GOLD) }
+            oc.setPadding(dp(10), dp(8), dp(10), dp(8))
+            oc.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) }
+            oc.addView(tv("وصلك طلب ملف من ${off.from}", 14f, GOLD, true))
+            oc.addView(tv("${off.fName} — ${Pure.fmtBytes(off.size)}", 13f))
+            val rowB = LinearLayout(this); rowB.orientation = LinearLayout.HORIZONTAL
+            val acc = btn("قبول", true) { Xfer.resolve(off.id, true); toast("اتقبل ✓ — النقل بدأ"); build() }
+            acc.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { topMargin = dp(6); marginEnd = dp(4) }
+            val rej = btn("رفض") { Xfer.resolve(off.id, false); toast("اترفض"); build() }
+            rej.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { topMargin = dp(6); marginStart = dp(4) }
+            rowB.addView(acc); rowB.addView(rej)
+            oc.addView(rowB)
+            xc.addView(oc)
+        }
+        if (Xfer.lastStatus.isNotEmpty()) xc.addView(tv(Xfer.lastStatus, 12.5f, MUTED))
+        xc.addView(tv("ابعت واستقبل ملفات مع أي جهاز عليه A2R على نفس الواي فاي. كل عملية بتوصلك كطلب (قبول/رفض) والمستلم بيتحفظ في Download/A2R.", 12.5f, MUTED))
+        xc.addView(sendBtn("⬆   ابعت ملف") { pickFile() })
+        xc.addView(btn("اربط جهاز قريب (عليه A2R)") { pairFlow() })
+        if (!showLinkCard()) xc.addView(tv("الكود اللي الجهاز التاني هيطلبه: ⋮ فوق ← «كود الربط»", 12f, MUTED))
+        val peers = Cfg.peers()
+        if (peers.length() > 0) {
+            xc.addView(tv("أجهزة مربوطة للإرسال:", 13f, MUTED))
+            for (pk in peers.keys()) {
+                val p = peers.getJSONObject(pk)
+                xc.addView(btn("إلغاء ربط «" + p.optString("name") + "»") {
+                    android.app.AlertDialog.Builder(this).setMessage("تلغي ربط «" + p.optString("name") + "»؟ هتحتاجوا الكود تاني.")
+                        .setPositiveButton("إلغاء الربط") { _, _ -> Cfg.removePeer(pk); build() }.setNegativeButton("لا", null).show()
+                })
+            }
+        }
+        val hist = Xfer.history(this)
+        if (hist.length() > 0) {
+            xc.addView(tv("آخر الملفات:", 13f, MUTED))
+            for (idx in hist.length() - 1 downTo maxOf(0, hist.length() - 8)) {
+                val h = hist.getJSONObject(idx)
+                xc.addView(tv((if (h.optString("d") == "in") "⬇ وصلك" else "⬆ بعتّ") + " «" + h.optString("n") + "» (" + Pure.fmtBytes(h.optLong("s")) + ")" +
+                    (if (h.optString("o").isNotEmpty()) " — " + h.optString("o") else "") + "  " + android.text.format.DateFormat.format("dd/MM HH:mm", h.optLong("t")), 12.5f))
+                if (h.optString("d") == "in" && h.optString("u").isNotEmpty()) xc.addView(btn("فتح «" + h.optString("n") + "»") { openFile(h.optString("u"), h.optString("n")) })
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 33 && !Perm.notif(this))
+            xc.addView(permBtn("اسمح بالإشعارات (علشان طلبات الملفات توصلك)") { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10) })
+        if (Build.VERSION.SDK_INT in 23..28 && !Perm.has(this, Manifest.permission.WRITE_EXTERNAL_STORAGE))
+            xc.addView(permBtn("اسمح بحفظ الملفات المستلمة") { requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 9) })
+        root.addView(xc)
 
         // الصلاحيات
         val pc = card()
@@ -1707,8 +1775,95 @@ class MainActivity : Activity() {
         bc.addView(tv("القايمة بتتغير من A2R Home بس.", 12f, MUTED))
         root.addView(bc)
 
-        // الربط
-        val lc = card()
+        // الربط — يظهر في الشاشة بس لحد أول ربط مع A2R Home (أو لو الربط كله اتلغى)
+        if (showLinkCard()) {
+            val lc = card()
+            linkContent(lc, null)
+            root.addView(lc)
+        }
+
+        // ملخص النهارده
+        val sc = card()
+        sc.addView(tv("النهارده على الجهاز ده", 15f, Color.WHITE, true))
+        val box = LinearLayout(this); box.orientation = LinearLayout.VERTICAL
+        box.addView(tv("بيحسب…", 13f, MUTED))
+        sc.addView(box); summaryBox = box
+        root.addView(sc)
+        loadSummary()
+    }
+
+    private fun nameField(init: String): EditText = EditText(this).apply {
+        setText(init); hint = "مثلاً: موبايل ماما"; setHintTextColor(0x80FFFFFF.toInt())
+        setTextColor(Color.WHITE); inputType = InputType.TYPE_CLASS_TEXT; textDirection = View.TEXT_DIRECTION_RTL
+        background = GradientDrawable().apply { setColor(SURF2); cornerRadius = dp(14).toFloat() }
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+    }
+
+    // 1.5.2: زرار الإرسال — أكبر ومتدرج، مختلف عن أي زرار تاني
+    private fun sendBtn(t: String, on: () -> Unit): Button = Button(this).apply {
+        text = t; isAllCaps = false; textSize = 18f; typeface = Typeface.DEFAULT_BOLD
+        setTextColor(0xFF1A1405.toInt())
+        background = GradientDrawable(GradientDrawable.Orientation.RIGHT_LEFT, intArrayOf(0xFFF5D27A.toInt(), GOLD, 0xFFC98F22.toInt())).apply { cornerRadius = dp(16).toFloat() }
+        setPadding(dp(12), dp(16), dp(12), dp(16))
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10); bottomMargin = dp(4) }
+        setOnClickListener { on() }
+    }
+
+    // 1.5.2: أزرار الصلاحيات — صغيرة بحدود برتقالي، مش شبه زرار الإرسال
+    private fun permBtn(t: String, on: () -> Unit): Button = Button(this).apply {
+        text = "⚠  $t"; isAllCaps = false; textSize = 12.5f
+        setTextColor(0xFFFFB45A.toInt())
+        background = GradientDrawable().apply { setColor(0x00000000); cornerRadius = dp(12).toFloat(); setStroke(dp(1), 0x99FFB45A.toInt()) }
+        setPadding(dp(10), dp(4), dp(10), dp(4)); minHeight = 0; minimumHeight = 0
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) }
+        setOnClickListener { on() }
+    }
+
+    private fun showMenu(anchor: View) {
+        val pm = android.widget.PopupMenu(this, anchor)
+        pm.menu.add(0, 1, 0, "تغيير الاسم")
+        pm.menu.add(0, 2, 1, "كود الربط (A2R Home والأجهزة القريبة)")
+        pm.setOnMenuItemClickListener { mi ->
+            when (mi.itemId) { 1 -> renameDialog(); 2 -> codeDialog() }
+            true
+        }
+        pm.show()
+    }
+
+    private fun renameDialog() {
+        val e = nameField(if (Cfg.named) Cfg.name else "")
+        val box = LinearLayout(this); box.orientation = LinearLayout.VERTICAL; box.setPadding(dp(18), dp(8), dp(18), 0)
+        box.addView(tv("هيظهر بيه في A2R Home", 12.5f, MUTED)); box.addView(e)
+        val d = android.app.AlertDialog.Builder(this).setTitle("تغيير الاسم").setView(box)
+            .setPositiveButton("حفظ", null).setNegativeButton("إلغاء", null).create()
+        d.setOnShowListener {
+            d.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val v = e.text.toString().trim()
+                if (v.isEmpty()) toast("اكتب اسم للجهاز") else { Cfg.name = v; toast("اتحفظ ✓"); d.dismiss(); build() }
+            }
+        }
+        d.show()
+    }
+
+    private fun codeDialog() {
+        val sv = ScrollView(this)
+        val box = LinearLayout(this); box.orientation = LinearLayout.VERTICAL
+        box.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        box.setBackgroundColor(SURF); box.setPadding(dp(16), dp(12), dp(16), dp(12))
+        sv.addView(box)
+        val d = android.app.AlertDialog.Builder(this).setView(sv).setNegativeButton("قفل", null).create()
+        fun render() { box.removeAllViews(); linkContent(box) { d.dismiss() } ; }
+        linkRender = { render() }
+        d.setOnDismissListener { linkRender = null; build() }
+        render()
+        d.show()
+    }
+
+    private var linkRender: (() -> Unit)? = null
+
+    /** محتوى كارت الربط — بيتستخدم في الشاشة (قبل أول ربط) وفي ⋮ «كود الربط». dismiss != null يعني جوه الدايالوج */
+    private fun linkContent(lc: LinearLayout, dismiss: (() -> Unit)?) {
+        val refresh = { if (dismiss != null) linkRender?.invoke() else build() }
         lc.addView(tv("الربط مع A2R Home", 15f, Color.WHITE, true))
         val ips = Server.localIps()
         lc.addView(tv(if (ips.isEmpty()) "الجهاز مش متوصل بالواي فاي" else "عنوان الجهاز: " + ips.joinToString("  •  "), 13f, MUTED))
@@ -1719,72 +1874,12 @@ class MainActivity : Activity() {
         val n = Cfg.tokens().length()
         lc.addView(tv("مربوط مع: $n " + (if (n == 1) "موبايل" else "موبايلات") +
             (if (Server.lastPull > 0) "  •  آخر سحب: " + android.text.format.DateFormat.format("dd/MM HH:mm", Server.lastPull) else ""), 13f, if (n > 0) OK else MUTED))
-        lc.addView(btn("كود جديد") { Cfg.newCode(); build() })
+        lc.addView(btn("كود جديد") { Cfg.newCode(); refresh() })
         if (n > 0) lc.addView(btn("إلغاء ربط الكل") {
             android.app.AlertDialog.Builder(this).setMessage("تلغي الربط؟ A2R Home هيحتاج الكود تاني.")
-                .setPositiveButton("إلغاء الربط") { _, _ -> Cfg.clearTokens(); build() }.setNegativeButton("لا", null).show()
+                .setPositiveButton("إلغاء الربط") { _, _ -> Cfg.clearTokens(); if (dismiss != null) dismiss() else build() }.setNegativeButton("لا", null).show()
         })
-        root.addView(lc)
 
-        // 1.5: نقل الملفات بين أجهزة A2R
-        val xc = card()
-        xc.addView(tv("نقل الملفات", 15f, Color.WHITE, true))
-        val off = Xfer.pending()
-        if (off != null) {
-            val oc = LinearLayout(this); oc.orientation = LinearLayout.VERTICAL
-            oc.background = GradientDrawable().apply { setColor(SURF2); cornerRadius = dp(14).toFloat(); setStroke(dp(1), GOLD) }
-            oc.setPadding(dp(10), dp(8), dp(10), dp(8))
-            oc.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) }
-            oc.addView(tv("وصلك طلب ملف من ${off.from}", 14f, GOLD, true))
-            oc.addView(tv("${off.fName} — ${Pure.fmtBytes(off.size)}", 13f))
-            val rowB = LinearLayout(this); rowB.orientation = LinearLayout.HORIZONTAL
-            val acc = btn("قبول", true) { Xfer.resolve(off.id, true); toast("اتقبل ✓ — النقل بدأ"); build() }
-            acc.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { topMargin = dp(6); marginEnd = dp(4) }
-            val rej = btn("رفض") { Xfer.resolve(off.id, false); toast("اترفض"); build() }
-            rej.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { topMargin = dp(6); marginStart = dp(4) }
-            rowB.addView(acc); rowB.addView(rej)
-            oc.addView(rowB)
-            xc.addView(oc)
-        }
-        if (Xfer.lastStatus.isNotEmpty()) xc.addView(tv(Xfer.lastStatus, 12.5f, MUTED))
-        xc.addView(tv("ابعت واستقبل ملفات مع أي جهاز عليه A2R على نفس الواي فاي. كل عملية بتوصلك كطلب (قبول/رفض) والمستلم بيتحفظ في Download/A2R.", 12.5f, MUTED))
-        xc.addView(btn("ابعت ملف", true) { pickFile() })
-        xc.addView(btn("اربط جهاز قريب (عليه A2R)") { pairFlow() })
-        val peers = Cfg.peers()
-        if (peers.length() > 0) {
-            xc.addView(tv("أجهزة مربوطة للإرسال:", 13f, MUTED))
-            for (pk in peers.keys()) {
-                val p = peers.getJSONObject(pk)
-                xc.addView(btn("إلغاء ربط «" + p.optString("name") + "»") {
-                    android.app.AlertDialog.Builder(this).setMessage("تلغي ربط «" + p.optString("name") + "»؟ هتحتاجوا الكود تاني.")
-                        .setPositiveButton("إلغاء الربط") { _, _ -> Cfg.removePeer(pk); build() }.setNegativeButton("لا", null).show()
-                })
-            }
-        }
-        val hist = Xfer.history(this)
-        if (hist.length() > 0) {
-            xc.addView(tv("آخر الملفات:", 13f, MUTED))
-            for (idx in hist.length() - 1 downTo maxOf(0, hist.length() - 8)) {
-                val h = hist.getJSONObject(idx)
-                xc.addView(tv((if (h.optString("d") == "in") "⬇ وصلك" else "⬆ بعتّ") + " «" + h.optString("n") + "» (" + Pure.fmtBytes(h.optLong("s")) + ")" +
-                    (if (h.optString("o").isNotEmpty()) " — " + h.optString("o") else "") + "  " + android.text.format.DateFormat.format("dd/MM HH:mm", h.optLong("t")), 12.5f))
-                if (h.optString("d") == "in" && h.optString("u").isNotEmpty()) xc.addView(btn("فتح «" + h.optString("n") + "»") { openFile(h.optString("u"), h.optString("n")) })
-            }
-        }
-        if (Build.VERSION.SDK_INT >= 33 && !Perm.notif(this))
-            xc.addView(btn("اسمح بالإشعارات (علشان طلبات الملفات توصلك)", true) { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10) })
-        if (Build.VERSION.SDK_INT in 23..28 && !Perm.has(this, Manifest.permission.WRITE_EXTERNAL_STORAGE))
-            xc.addView(btn("اسمح بحفظ الملفات المستلمة", true) { requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 9) })
-        root.addView(xc)
-
-        // ملخص النهارده
-        val sc = card()
-        sc.addView(tv("النهارده على الجهاز ده", 15f, Color.WHITE, true))
-        val box = LinearLayout(this); box.orientation = LinearLayout.VERTICAL
-        box.addView(tv("بيحسب…", 13f, MUTED))
-        sc.addView(box); summaryBox = box
-        root.addView(sc)
-        loadSummary()
     }
 
     private fun loadSummary() {
