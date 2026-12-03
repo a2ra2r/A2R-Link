@@ -656,6 +656,8 @@ object Perm {
             off || !nm.areNotificationsEnabled()
         } catch (e: Exception) { false }
     }
+    // 1.5.1: checkSelfPermission موجودة من أندرويد 6 بس — على 5/5.1 الصلاحيات بتتاخد وقت التثبيت (كانت بتوقّع التطبيق)
+    fun has(c: Context, p: String): Boolean = Build.VERSION.SDK_INT < 23 || c.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
     fun notif(c: Context): Boolean = Build.VERSION.SDK_INT < 33 || c.checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED
     fun battery(c: Context): Boolean = Build.VERSION.SDK_INT < 23 || (c.getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(c.packageName)
 }
@@ -1186,7 +1188,7 @@ object Server {
         val off = Xfer.takeAccepted(q["id"] ?: "", q["key"] ?: "", k.inetAddress.hostAddress ?: "")
         if (off == null) return send(o, 403, JSONObject().put("error", "no_offer"))
         if (n != off.size) return send(o, 400, JSONObject().put("error", "size_mismatch"))
-        if (Build.VERSION.SDK_INT < 29 && c.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED)
+        if (Build.VERSION.SDK_INT < 29 && !Perm.has(c, Manifest.permission.WRITE_EXTERNAL_STORAGE))
             return send(o, 403, JSONObject().put("error", "no_storage_perm"))
         k.soTimeout = 60_000
         try {
@@ -1225,6 +1227,37 @@ object Ui {
 }
 
 // ====================== الخدمة اللي شغالة في الخلفية ======================
+// 1.5.1: لو التطبيق وقع، سبب الوقعة بيتكتب في ملف علشان نعرفه (وبعدها أندرويد يكمّل عادي)
+object CrashLog {
+    @Volatile private var on = false
+    fun install(c: Context) {
+        if (on) return
+        on = true
+        val app = c.applicationContext ?: c
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try {
+                val sw = java.io.StringWriter(); e.printStackTrace(java.io.PrintWriter(sw))
+                val ver = try { app.packageManager.getPackageInfo(app.packageName, 0).versionName } catch (x: Throwable) { "?" }
+                val txt = "---- " + android.text.format.DateFormat.format("yyyy-MM-dd HH:mm:ss", System.currentTimeMillis()) +
+                    " v" + ver + " Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ") " + Build.MANUFACTURER + " " + Build.MODEL +
+                    " thread=" + t.name + "\n" + sw.toString().take(12000) + "\n"
+                val files = ArrayList<File>()
+                try { app.getExternalFilesDir(null)?.let { files.add(File(it, "crash.txt")) } } catch (x: Throwable) {}
+                if (Build.VERSION.SDK_INT < 29) try {
+                    val d = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "A2R"); d.mkdirs()
+                    files.add(File(d, "link_crash.txt"))
+                } catch (x: Throwable) {}
+                for (f in files) try {
+                    if (f.length() > 200_000) f.delete()
+                    f.appendText(txt)
+                } catch (x: Throwable) {}
+            } catch (x: Throwable) {}
+            prev?.uncaughtException(t, e)
+        }
+    }
+}
+
 class LinkService : Service() {
     private val h = Handler(Looper.getMainLooper())
     private var mlock: WifiManager.MulticastLock? = null
@@ -1240,6 +1273,7 @@ class LinkService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        CrashLog.install(this)
         Cfg.init(this)
         goForeground()
         Server.start(this)
@@ -1305,7 +1339,7 @@ class LinkService : Service() {
 }
 
 class BootReceiver : BroadcastReceiver() {
-    override fun onReceive(c: Context, i: Intent) { Cfg.init(c); LinkService.start(c) }
+    override fun onReceive(c: Context, i: Intent) { CrashLog.install(c); Cfg.init(c); LinkService.start(c) }
 }
 
 // ====================== المواقع: قراءة شريط العنوان في المتصفحات بس ======================
@@ -1318,6 +1352,7 @@ class SiteService : AccessibilityService() {
     private var launchers: Set<String> = emptySet()
 
     override fun onServiceConnected() {
+        CrashLog.install(this)
         super.onServiceConnected()
         Cfg.init(this)
         Cfg.p.edit().putLong("acc_on", System.currentTimeMillis()).apply()
@@ -1511,6 +1546,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        CrashLog.install(this)
         Cfg.init(this)
         window.statusBarColor = BG
         LinkService.start(this)
@@ -1737,7 +1773,7 @@ class MainActivity : Activity() {
         }
         if (Build.VERSION.SDK_INT >= 33 && !Perm.notif(this))
             xc.addView(btn("اسمح بالإشعارات (علشان طلبات الملفات توصلك)", true) { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10) })
-        if (Build.VERSION.SDK_INT < 29 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED)
+        if (Build.VERSION.SDK_INT in 23..28 && !Perm.has(this, Manifest.permission.WRITE_EXTERNAL_STORAGE))
             xc.addView(btn("اسمح بحفظ الملفات المستلمة", true) { requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 9) })
         root.addView(xc)
 
