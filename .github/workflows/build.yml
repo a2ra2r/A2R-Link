@@ -212,6 +212,8 @@ jobs:
               <!-- علشان يعرف أسماء التطبيقات على Android 11 وأحدث (من غيرها بيظهر رقم بدل الاسم) -->
               <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
               <uses-permission android:name="android.permission.READ_PHONE_STATE" android:maxSdkVersion="28"/>
+              <!-- 1.5: حفظ الملفات المستلمة في Download/A2R على أندرويد 9 وأقدم (10 وأحدث بيستخدم MediaStore من غير صلاحية) -->
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>
               <application
                   android:label="A2R Link"
                   android:icon="@mipmap/ic_launcher"
@@ -272,7 +274,7 @@ jobs:
           # 5) الموارد + الأيقونة
           "$BT/aapt2" compile --dir "$G/res" -o "$G/res.zip"
           "$BT/aapt2" link -o "$G/base.apk" -I "$ANDROID_JAR" --manifest "$G/AndroidManifest.xml" \
-            --min-sdk-version 21 --target-sdk-version 34 --version-code "$VC" --version-name "1.4.$VC" "$G/res.zip"
+            --min-sdk-version 21 --target-sdk-version 34 --version-code "$VC" --version-name "1.5.$VC" "$G/res.zip"
           cp "$G/base.apk" "$G/unsigned.apk"
           (cd "$G/dex" && zip -q -X ../unsigned.apk classes*.dex)
           "$BT/zipalign" -p -f 4 "$G/unsigned.apk" "$G/aligned.apk"
@@ -293,21 +295,21 @@ jobs:
           echo "$B" | grep -iE "^package:|sdkVersion|application-label:|uses-permission|native-code" || true
           echo "$B" | grep -qiE "^(min)?sdkVersion:'21'" || { echo "::error::minSdk مش 21"; exit 1; }
           echo "$B" | grep -qi "BIND_VPN_SERVICE" && { echo "::error::VPN موجود!"; exit 1; } || true
-          PERMS=$(echo "$B" | grep -E "^uses-permission" | grep -vE "'android.permission.(INTERNET|ACCESS_NETWORK_STATE|ACCESS_WIFI_STATE|CHANGE_WIFI_MULTICAST_STATE|RECEIVE_BOOT_COMPLETED|FOREGROUND_SERVICE|FOREGROUND_SERVICE_SPECIAL_USE|POST_NOTIFICATIONS|PACKAGE_USAGE_STATS|QUERY_ALL_PACKAGES|READ_PHONE_STATE)'" || true)
+          PERMS=$(echo "$B" | grep -E "^uses-permission" | grep -vE "'android.permission.(INTERNET|ACCESS_NETWORK_STATE|ACCESS_WIFI_STATE|CHANGE_WIFI_MULTICAST_STATE|RECEIVE_BOOT_COMPLETED|FOREGROUND_SERVICE|FOREGROUND_SERVICE_SPECIAL_USE|POST_NOTIFICATIONS|PACKAGE_USAGE_STATS|QUERY_ALL_PACKAGES|READ_PHONE_STATE|WRITE_EXTERNAL_STORAGE|READ_EXTERNAL_STORAGE)'" || true)
           [ -z "$PERMS" ] || { echo "::error::فيه صلاحيات زيادة: $PERMS"; exit 1; }
           SZ=$(du -h A2R-Link.apk | cut -f1)
-          echo "### ✅ A2R Link 1.4.$VC — الحجم $SZ — Android 5 وأحدث — شبكة البيت بس، من غير VPN" >> "$GITHUB_STEP_SUMMARY"
+          echo "### ✅ A2R Link 1.5.$VC — الحجم $SZ — Android 5 وأحدث — شبكة البيت بس، من غير VPN" >> "$GITHUB_STEP_SUMMARY"
           echo "- توقيع الـ APK: \`$GOT\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK (Artifacts)
         uses: actions/upload-artifact@v4
         with:
-          name: A2R-Link-1.4.${{ github.run_number }}
+          name: A2R-Link-1.5.${{ github.run_number }}
           path: A2R-Link.apk
 
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.4.${{ github.run_number }}
-          name: A2R Link v1.4.${{ github.run_number }}
+          tag_name: v1.5.${{ github.run_number }}
+          name: A2R Link v1.5.${{ github.run_number }}
           files: A2R-Link.apk
