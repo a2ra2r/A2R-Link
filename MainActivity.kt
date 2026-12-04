@@ -83,7 +83,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-const val VERSION = "1.5"
+const val VERSION = "1.5.3"
 const val HTTP_PORT = 47810
 const val UDP_PORT = 47811
 const val KEEP_DAYS = 62
@@ -284,6 +284,8 @@ object Cfg {
         dir = c.applicationContext.filesDir
         if (p.getString("id", null) == null) p.edit().putString("id", hex(8)).apply()
         if (p.getString("code", null) == null) newCode()
+        // 1.5.3: نقل الملفات بقى من غير ربط بالكود → نشيل بيانات ربط الأجهزة القريبة القديمة (ربط A2R Home زي ما هو)
+        if (!p.getBoolean("peers_cleared_153", false)) p.edit().remove("peers").remove("ptokens").putBoolean("peers_cleared_153", true).apply()
     }
 
     fun hex(n: Int): String { val b = ByteArray(n); rnd.nextBytes(b); return b.joinToString("") { String.format("%02x", it) } }
@@ -865,7 +867,8 @@ object Xfer {
             setDataAndType(Uri.parse(uri), mimeOf(name))
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        val pi = PendingIntent.getActivity(c, ("open" + uri).hashCode(), openI, PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0))
+        val chooser = Intent.createChooser(openI, "افتح «$name» بـ…").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val pi = PendingIntent.getActivity(c, ("open" + uri).hashCode(), chooser, PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0))
         val ic = c.resources.getIdentifier("ic_stat", "drawable", c.packageName)
         @Suppress("DEPRECATION")
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(c, CH) else Notification.Builder(c).setPriority(Notification.PRIORITY_HIGH)
@@ -1167,17 +1170,13 @@ object Server {
         val j = try { JSONObject(bodyS) } catch (e: Exception) { JSONObject() }
         val size = j.optLong("size", -1)
         if (size <= 0 || size > Xfer.MAX_FILE) return send(o, 400, JSONObject().put("error", "bad_size"))
-        var from = j.optString("from").trim()
-        // لو المرسل مربوط عندنا: نعرض اسمه المتسجل (أوثق من اللي بيبعته)
-        val tok = headers["x-a2r-token"]
-        var known = false
-        if (!tok.isNullOrEmpty()) {
-            val tn = Cfg.ptokens().optString(tok).ifEmpty { Cfg.tokens().optString(tok) }
-            if (tn.isNotEmpty()) { from = tn; known = true }
-        }
-        if (from.isEmpty()) from = k.inetAddress.hostAddress ?: "جهاز"
-        if (!known) from = from.take(30) + " (مش مربوط)" // الاسم ده المرسل كاتبه بنفسه — ممكن يكون أي حاجة
-        val off = Xfer.offerWait(c, from, j.optString("name"), size, k.inetAddress.hostAddress ?: "")
+        // 1.5.3: من غير ربط — أي جهاز A2R على نفس الواي فاي يقدر يبعت «عرض»، والقبول/الرفض هو الحماية.
+        // العرض ده بيدي حق «ملف واحد بعد القبول» بس — مش /usage ولا /rules (دول لسه بتوكن A2R Home).
+        val ip = k.inetAddress.hostAddress ?: ""
+        var from = j.optString("from").replace(Regex("[\\x00-\\x1f]"), " ").trim().take(30)
+        if (from.isEmpty()) from = "جهاز"
+        if (ip.isNotEmpty()) from = "$from ($ip)"
+        val off = Xfer.offerWait(c, from, j.optString("name"), size, ip)
         if (off == null) return send(o, 409, JSONObject().put("error", "busy"))
         if (off.accept) send(o, 200, JSONObject().put("accept", true).put("id", off.id).put("key", off.key))
         else send(o, 200, JSONObject().put("accept", false))
@@ -1691,21 +1690,8 @@ class MainActivity : Activity() {
             xc.addView(oc)
         }
         if (Xfer.lastStatus.isNotEmpty()) xc.addView(tv(Xfer.lastStatus, 12.5f, MUTED))
-        xc.addView(tv("ابعت واستقبل ملفات مع أي جهاز عليه A2R على نفس الواي فاي. كل عملية بتوصلك كطلب (قبول/رفض) والمستلم بيتحفظ في Download/A2R.", 12.5f, MUTED))
+        xc.addView(tv("ابعت واستقبل ملفات مع أي جهاز عليه A2R على نفس الواي فاي — من غير كود. الجهاز التاني بيوصله طلب (قبول/رفض) فيه اسمك ورقمك على الشبكة والملف، والمستلم بيتحفظ في Download/A2R.", 12.5f, MUTED))
         xc.addView(sendBtn("⬆   ابعت ملف") { pickFile() })
-        xc.addView(btn("اربط جهاز قريب (عليه A2R)") { pairFlow() })
-        if (!showLinkCard()) xc.addView(tv("الكود اللي الجهاز التاني هيطلبه: ⋮ فوق ← «كود الربط»", 12f, MUTED))
-        val peers = Cfg.peers()
-        if (peers.length() > 0) {
-            xc.addView(tv("أجهزة مربوطة للإرسال:", 13f, MUTED))
-            for (pk in peers.keys()) {
-                val p = peers.getJSONObject(pk)
-                xc.addView(btn("إلغاء ربط «" + p.optString("name") + "»") {
-                    android.app.AlertDialog.Builder(this).setMessage("تلغي ربط «" + p.optString("name") + "»؟ هتحتاجوا الكود تاني.")
-                        .setPositiveButton("إلغاء الربط") { _, _ -> Cfg.removePeer(pk); build() }.setNegativeButton("لا", null).show()
-                })
-            }
-        }
         val hist = Xfer.history(this)
         if (hist.length() > 0) {
             xc.addView(tv("آخر الملفات:", 13f, MUTED))
@@ -1908,73 +1894,66 @@ class MainActivity : Activity() {
     }
 
     // ---------- 1.5: نقل الملفات ----------
+    // 1.5.3: اختيار الملف من أي مدير ملفات/تطبيق على الموبايل (قايمة النظام «افتح بـ»)، ومن أكتر من ملف مرة واحدة
     private fun pickFile() {
+        val get = Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
         try {
-            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }, 77)
-        } catch (e: Exception) { toast("مفيش مدير ملفات على الجهاز") }
+            startActivityForResult(Intent.createChooser(get, "اختار الملف من…"), 77)
+        } catch (e: Exception) {
+            try {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"; putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true) }, 77)
+            } catch (x: Exception) { toast("مفيش مدير ملفات على الجهاز") }
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 77 && resultCode == RESULT_OK && data?.data != null) chooseTarget(data.data!!)
+        if (requestCode != 77 || resultCode != RESULT_OK || data == null) return
+        val uris = ArrayList<Uri>()
+        val cd = data.clipData
+        if (cd != null) for (k in 0 until cd.itemCount) cd.getItemAt(k)?.uri?.let { if (it !in uris) uris.add(it) }
+        data.data?.let { if (it !in uris) uris.add(it) }
+        if (uris.isNotEmpty()) chooseTarget(uris)
     }
 
-    private fun chooseTarget(uri: Uri) {
+    private fun chooseTarget(uris: List<Uri>) {
         toast("بدوّر على أجهزة A2R على الواي فاي…")
         Thread {
             val devs = Xfer.scan()
             runOnUiThread {
                 if (devs.isEmpty()) { toast("ملقتش أجهزة A2R شغالة — افتح A2R على الجهاز التاني واتأكد إنكم على نفس الواي فاي"); return@runOnUiThread }
                 android.app.AlertDialog.Builder(this).setTitle("ابعت لمين؟")
-                    .setItems(devs.map { it.name + "  (" + it.host + ")" }.toTypedArray()) { _, w -> sendTo(devs[w], uri) }
+                    .setItems(devs.map { it.name + "  (" + it.host + ")" }.toTypedArray()) { _, w -> sendTo(devs[w], uris) }
                     .setNegativeButton("إلغاء", null).show()
             }
         }.start()
     }
 
-    private fun sendTo(peer: Xfer.Peer, uri: Uri) {
-        if (Xfer.peerToken(peer.id) == null) { pairFlow(peer) { sendTo(peer, uri) }; return } // لازم ربط بالكود الأول (مرة واحدة)
+    // كل ملف بيوصل للجهاز التاني كطلب لوحده (قبول/رفض)، واحد ورا التاني
+    private fun sendTo(peer: Xfer.Peer, uris: List<Uri>) {
         val dlg = android.app.AlertDialog.Builder(this).setTitle("بيبعت لـ «${peer.name}»").setMessage("…").setCancelable(false).show()
         Thread {
-            val r = Xfer.send(this, peer, uri) { s -> runOnUiThread { try { dlg.setMessage(s) } catch (e: Exception) {} } }
-            runOnUiThread { try { dlg.dismiss() } catch (e: Exception) {}; toast(r); Xfer.lastStatus = r; build() }
-        }.start()
-    }
-
-    private fun pairFlow(pre: Xfer.Peer? = null, onDone: (() -> Unit)? = null) {
-        Thread {
-            val devs = if (pre != null) listOf(pre) else Xfer.scan()
-            runOnUiThread {
-                if (devs.isEmpty()) { toast("ملقتش أجهزة A2R شغالة على الواي فاي"); return@runOnUiThread }
-                val pick = { peer: Xfer.Peer ->
-                    val input = EditText(this).apply {
-                        hint = "الكود اللي على شاشة «${peer.name}» (6 أرقام)"; setHintTextColor(0x80FFFFFF.toInt())
-                        setTextColor(Color.WHITE); inputType = InputType.TYPE_CLASS_NUMBER; textDirection = View.TEXT_DIRECTION_LTR
-                        gravity = Gravity.CENTER; textSize = 22f; typeface = Typeface.MONOSPACE
-                    }
-                    android.app.AlertDialog.Builder(this).setTitle("اربط مع «${peer.name}»").setView(input)
-                        .setPositiveButton("اربط") { _, _ ->
-                            Thread {
-                                val r = Xfer.pairWith(peer, input.text.toString())
-                                runOnUiThread { toast(r); build(); if (r.startsWith("تمام") && onDone != null) onDone() }
-                            }.start()
-                        }
-                        .setNegativeButton("إلغاء", null).show()
-                }
-                if (devs.size == 1) pick(devs[0])
-                else android.app.AlertDialog.Builder(this).setTitle("اربط مع مين؟")
-                    .setItems(devs.map { it.name + "  (" + it.host + ")" }.toTypedArray()) { _, w -> pick(devs[w]) }
-                    .setNegativeButton("إلغاء", null).show()
+            val res = ArrayList<String>()
+            for ((k, uri) in uris.withIndex()) {
+                val pre = if (uris.size > 1) "(${k + 1}/${uris.size}) " else ""
+                res.add(Xfer.send(this, peer, uri) { s -> runOnUiThread { try { dlg.setMessage(pre + s) } catch (e: Exception) {} } })
             }
+            val r = if (res.size == 1) res[0] else res.joinToString("\n")
+            runOnUiThread { try { dlg.dismiss() } catch (e: Exception) {}; toast(if (res.size == 1) r else "خلص — ${res.count { it.startsWith("اتبعت") }} من ${res.size} اتبعتوا"); Xfer.lastStatus = r; build() }
         }.start()
     }
 
+    // 1.5.3: فتح الملف المستلم بأي تطبيق يختاره (قايمة النظام)، مش تطبيق واحد متثبت
     private fun openFile(uri: String, name: String) {
+        val v = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(Uri.parse(uri), Xfer.mimeOf(name))
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
         try {
-            startActivity(Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(Uri.parse(uri), Xfer.mimeOf(name))
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-            })
+            startActivity(Intent.createChooser(v, "افتح «$name» بـ…").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         } catch (e: Exception) { toast("مفيش تطبيق يفتح النوع ده — الملف في Download/A2R") }
     }
 
