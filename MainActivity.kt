@@ -1795,6 +1795,348 @@ object Browsers {
 }
 
 // ====================== الشاشة ======================
+// ====================== 1.6: تحديث التطبيق من GitHub (آخر Release في نفس الريبو) ======================
+// بيدوّر بهدوء أول ما التطبيق يفتح (وكل ~6 ساعات وهو مفتوح) — طلب واحد بس. لو في نسخة أحدث فيها APK:
+// «في تحديث جديد vX — حدّث دلوقتي» (حدّث / بعدين). مبيثبتش لوحده: شاشة التثبيت بتاعة أندرويد هي اللي بتسأل.
+// لو التنزيل فشل بيفتح لينك التحديث في المتصفح. مفيش VPN ومفيش أي بيانات بتتبعت — بس بيسأل GitHub عن آخر نسخة.
+
+/** مقارنة النسخ (منطق صافي من غير أندرويد — عليه اختبارات). التاج v1.6.N والنسخة المتثبتة 1.6.N (N = رقم البناء = versionCode) */
+object UpdVer {
+    /** الأرقام بس: "v1.6.12" → [1, 6, 12] */
+    fun nums(s: String?): IntArray {
+        if (s == null) return IntArray(0)
+        val p = s.split(Regex("[^0-9]+")).filter { it.isNotEmpty() }
+        return IntArray(p.size) { i -> p[i].take(9).toIntOrNull() ?: 0 }
+    }
+
+    /** >0 لو a أحدث من b — رقم رقم (1.6.10 أحدث من 1.6.9) */
+    fun compare(a: String?, b: String?): Int {
+        val x = nums(a); val y = nums(b)
+        for (i in 0 until maxOf(x.size, y.size)) {
+            val u = if (i < x.size) x[i] else 0; val v = if (i < y.size) y[i] else 0
+            if (u != v) return if (u < v) -1 else 1
+        }
+        return 0
+    }
+
+    /** النسخة اللي على GitHub أحدث من المتثبتة؟ */
+    fun newer(remoteTag: String?, curName: String?, curCode: Long): Boolean {
+        val r = nums(remoteTag)
+        if (r.isEmpty()) return false
+        if (nums(curName).isNotEmpty()) return compare(remoteTag, curName) > 0
+        return r[r.size - 1] > curCode
+    }
+}
+
+/** مزوّد ملفات صغير (بدل androidx FileProvider) — بيدّي شاشة التثبيت ملف التحديث بس (ملفات .apk في cache/upd) */
+class UpdFiles : android.content.ContentProvider() {
+    companion object {
+        const val AUTH = "com.a2r.link.upd"
+        fun uriFor(f: File): Uri = Uri.parse("content://$AUTH/" + Uri.encode(f.name))
+    }
+    private fun fileOf(uri: Uri): File? {
+        val c = context ?: return null
+        val n = uri.lastPathSegment ?: return null
+        if (n.contains('/') || n.startsWith(".") || !n.endsWith(".apk")) return null
+        val f = File(File(c.cacheDir, "upd"), n)
+        return if (f.isFile) f else null
+    }
+    override fun onCreate(): Boolean = true
+    override fun getType(uri: Uri): String = Upd.MIME
+    override fun openFile(uri: Uri, mode: String): android.os.ParcelFileDescriptor? {
+        if (mode != "r") throw java.io.FileNotFoundException("read only")
+        val f = fileOf(uri) ?: throw java.io.FileNotFoundException(uri.toString())
+        return android.os.ParcelFileDescriptor.open(f, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+    }
+    override fun query(uri: Uri, proj: Array<out String>?, sel: String?, args: Array<out String>?, sort: String?): android.database.Cursor? {
+        val f = fileOf(uri) ?: return null
+        val cols = arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE)
+        val c = android.database.MatrixCursor(cols, 1)
+        c.addRow(arrayOf<Any>(f.name, f.length()))
+        return c
+    }
+    override fun insert(uri: Uri, v: ContentValues?): Uri? = null
+    override fun delete(uri: Uri, sel: String?, args: Array<out String>?): Int = 0
+    override fun update(uri: Uri, v: ContentValues?, sel: String?, args: Array<out String>?): Int = 0
+}
+
+class Upd(private val act: Activity) {
+    companion object {
+        const val OWNER = "a2ra2r"
+        const val REPO = "A2R-Link"
+        const val API = "https://api.github.com/repos/$OWNER/$REPO/releases/latest"
+        const val WEB = "https://github.com/$OWNER/$REPO/releases/latest"
+        const val APK_NAME = "A2R-Link.apk" // اسم الملف في الـRelease (من build.yml)
+        const val EVERY = 6L * 60 * 60 * 1000
+        const val MIME = "application/vnd.android.package-archive"
+    }
+
+    @Volatile private var busy = false
+    private var skip = false          // «بعدين» = لحد الفتحة الجاية
+    private var lastCheck = 0L
+    private var tag: String? = null; private var apkUrl: String? = null; private var pageUrl: String? = null
+    private var apkSize = -1L
+    private var pendingInstall: File? = null   // مستني إذن «تثبيت تطبيقات غير معروفة» (أندرويد 8+)
+    @Volatile private var cancelDl = false
+    /** الشاشة بتقول هل ينفع نسأل دلوقتي (الشاشة الرئيسية بس، مش وسط شغل) */
+    var canAsk: () -> Boolean = { true }
+
+    init { cleanOld() }
+
+    // ---------------- النسخة ----------------
+    fun curName(): String = try { act.packageManager.getPackageInfo(act.packageName, 0).versionName ?: "" } catch (t: Throwable) { "" }
+    @Suppress("DEPRECATION")
+    fun curCode(): Long = try {
+        val pi = act.packageManager.getPackageInfo(act.packageName, 0)
+        if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
+    } catch (t: Throwable) { 0L }
+
+    // ---------------- الشبكة ----------------
+    @Suppress("DEPRECATION")
+    private fun online(): Boolean = try {
+        val cm = act.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager?
+        cm?.activeNetworkInfo?.isConnected == true
+    } catch (t: Throwable) { true }
+
+    private fun open(url: String): HttpURLConnection {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 15000; c.readTimeout = 20000
+        c.setRequestProperty("User-Agent", "A2R-Link-Updater")
+        return c
+    }
+
+    private fun readAll(i: InputStream): String {
+        val bo = ByteArrayOutputStream(); val b = ByteArray(8192)
+        var total = 0
+        i.use { s -> while (true) { val r = s.read(b); if (r <= 0) break; bo.write(b, 0, r); total += r; if (total > 2 * 1024 * 1024) break } }
+        return String(bo.toByteArray(), Charsets.UTF_8)
+    }
+
+    /** true لو عرف آخر نسخة (حتى لو مفيش APK) */
+    private fun fetchLatest(): Boolean {
+        tag = null; apkUrl = null; pageUrl = null; apkSize = -1
+        var c: HttpURLConnection? = null
+        try {
+            c = open(API)
+            c.setRequestProperty("Accept", "application/vnd.github+json")
+            if (c.responseCode == 200) {
+                val o = JSONObject(readAll(c.inputStream))
+                if (o.optBoolean("draft") || o.optBoolean("prerelease")) return false
+                tag = o.optString("tag_name", "").ifEmpty { null }
+                pageUrl = o.optString("html_url", WEB)
+                val asArr = o.optJSONArray("assets")
+                if (asArr != null) for (i in 0 until asArr.length()) {
+                    val a = asArr.optJSONObject(i) ?: continue
+                    val n = a.optString("name", "")
+                    if (n.lowercase(Locale.ROOT).endsWith(".apk")) {
+                        apkUrl = a.optString("browser_download_url", "").ifEmpty { null }
+                        apkSize = a.optLong("size", -1)
+                        if (n == APK_NAME) break
+                    }
+                }
+                return tag != null
+            }
+        } catch (t: Throwable) {
+        } finally { try { c?.disconnect() } catch (t: Throwable) {} }
+        // احتياطي: صفحة releases/latest بتحوّل على /releases/tag/vX
+        try {
+            c = open(WEB)
+            c.instanceFollowRedirects = false
+            val code = c.responseCode
+            val loc = c.getHeaderField("Location")
+            if (code in 300..399 && loc != null) {
+                val k = loc.indexOf("/releases/tag/")
+                if (k >= 0) {
+                    val t = Uri.decode(loc.substring(k + 14))
+                    tag = t; pageUrl = loc
+                    apkUrl = "https://github.com/$OWNER/$REPO/releases/download/" + Uri.encode(t) + "/" + APK_NAME
+                    return true
+                }
+            }
+        } catch (t: Throwable) {
+        } finally { try { c?.disconnect() } catch (t: Throwable) {} }
+        return false
+    }
+
+    // ---------------- الفحص ----------------
+    /** manual = من زرار «دوّر على تحديث» في الإعدادات */
+    fun check(manual: Boolean) {
+        if (busy) { if (manual) toast("بيدوّر على تحديث…"); return }
+        if (!manual && skip) return
+        if (!online()) { if (manual) toast("مفيش نت — جرّب تاني لما النت يشتغل"); return }
+        busy = true
+        lastCheck = System.currentTimeMillis()
+        if (manual) toast("بيدوّر على تحديث…")
+        Thread({
+            val ok = fetchLatest()
+            val nw = ok && apkUrl != null && UpdVer.newer(tag, curName(), curCode())
+            act.runOnUiThread {
+                busy = false
+                if (act.isFinishing) return@runOnUiThread
+                if (nw) { if (manual || canAsk()) showDialog() }
+                else if (manual) {
+                    if (!ok) msg("مقدرتش أوصل لـ GitHub دلوقتي. جرّب تاني بعدين.")
+                    else msg("إنت على آخر نسخة v" + curName())
+                }
+            }
+        }, "a2r-upd").start()
+    }
+
+    /** أول ما التطبيق يفتح */
+    fun onOpen() { if (lastCheck == 0L) check(false) }
+
+    /** من onResume: كل ~6 ساعات وهو مفتوح + نكمل التثبيت بعد إذن «مصادر غير معروفة» */
+    fun onResume() {
+        val f = pendingInstall
+        if (f != null) {
+            pendingInstall = null
+            if (Build.VERSION.SDK_INT < 26 || act.packageManager.canRequestPackageInstalls()) install(f)
+            else toast("لازم تسمح بتثبيت التحديث من الإعدادات علشان يتحدّث")
+            return
+        }
+        if (lastCheck > 0 && System.currentTimeMillis() - lastCheck > EVERY) check(false)
+    }
+
+    private fun vTag(t: String) = if (t.startsWith("v")) t else "v$t"
+
+    private fun showDialog() {
+        val t = tag ?: return
+        if (apkUrl == null || act.isFinishing) return
+        try {
+            android.app.AlertDialog.Builder(act)
+                .setTitle("في تحديث جديد " + vTag(t) + " — حدّث دلوقتي")
+                .setMessage("بياناتك والربط مع A2R Home مش هيتمسحوا.\nإنت دلوقتي على v" + curName())
+                .setPositiveButton("حدّث") { _, _ -> download() }
+                .setNegativeButton("بعدين") { _, _ -> skip = true }
+                .setOnCancelListener { skip = true }
+                .show()
+        } catch (x: Throwable) {}
+    }
+
+    private fun msg(m: String) {
+        try { android.app.AlertDialog.Builder(act).setMessage(m).setPositiveButton("تمام", null).show() } catch (x: Throwable) { toast(m) }
+    }
+
+    private fun toast(t: String) { try { Toast.makeText(act, t, Toast.LENGTH_SHORT).show() } catch (x: Throwable) {} }
+
+    // ---------------- التنزيل والتثبيت ----------------
+    /** أندرويد أقل من 7: ملف عادي في الكاش الخارجي (شاشة التثبيت تقدر تقراه). 7+: كاش التطبيق + UpdFiles (content://) */
+    private fun dlDir(): File {
+        var d: File? = null
+        if (Build.VERSION.SDK_INT < 24) d = act.externalCacheDir
+        if (d == null) d = act.cacheDir
+        val u = File(d, "upd"); u.mkdirs(); return u
+    }
+
+    private fun cleanOld() {
+        try { for (d in listOf(act.externalCacheDir, act.cacheDir)) { if (d == null) continue; File(d, "upd").listFiles()?.forEach { it.delete() } } } catch (x: Throwable) {}
+    }
+
+    @Suppress("DEPRECATION")
+    private fun download() {
+        val url = apkUrl ?: return
+        val tg = tag ?: return
+        cancelDl = false
+        val pd = android.app.ProgressDialog(act)
+        pd.setTitle("بينزّل التحديث " + vTag(tg))
+        pd.setMessage("استنى لحد ما يخلص…")
+        pd.setProgressStyle(android.app.ProgressDialog.STYLE_HORIZONTAL)
+        pd.isIndeterminate = apkSize <= 0
+        pd.max = 100
+        pd.setCancelable(false)
+        pd.setButton(android.content.DialogInterface.BUTTON_NEGATIVE, "إلغاء") { _, _ -> cancelDl = true }
+        try { pd.show() } catch (x: Throwable) {}
+        Thread({
+            val out = File(dlDir(), "A2R-Link-" + tg.replace(Regex("[^A-Za-z0-9._-]"), "") + ".apk")
+            var err: String? = null
+            var c: HttpURLConnection? = null
+            try {
+                c = open(url)
+                c.instanceFollowRedirects = true
+                c.readTimeout = 30000
+                val code = c.responseCode
+                if (code != 200) throw Exception("HTTP $code")
+                var len = c.contentLength.toLong()
+                if (len <= 0) len = apkSize
+                var got = 0L; var lastP = -1
+                c.inputStream.use { ins ->
+                    java.io.FileOutputStream(out).use { os ->
+                        val b = ByteArray(32768)
+                        while (true) {
+                            val r = ins.read(b); if (r <= 0) break
+                            if (cancelDl) throw InterruptedException()
+                            os.write(b, 0, r); got += r
+                            if (len > 0) {
+                                val p = minOf(100L, got * 100 / len).toInt()
+                                if (p != lastP) { lastP = p; act.runOnUiThread { try { pd.isIndeterminate = false; pd.progress = p } catch (x: Throwable) {} } }
+                            }
+                        }
+                    }
+                }
+                if (len > 0 && got != len) throw Exception("size")
+                if (!validApk(out)) throw Exception("apk")
+            } catch (ie: InterruptedException) { err = "cancel"
+            } catch (t: Throwable) { err = t.toString()
+            } finally { try { c?.disconnect() } catch (t: Throwable) {} }
+            val e = err
+            act.runOnUiThread {
+                try { pd.dismiss() } catch (x: Throwable) {}
+                if (e == null) { install(out); return@runOnUiThread }
+                out.delete()
+                if (e == "cancel") return@runOnUiThread
+                toast("التنزيل مكملش — هفتحلك لينك التحديث في المتصفح")
+                openBrowser(url)
+            }
+        }, "a2r-upd-dl").start()
+    }
+
+    /** الملف APK سليم ولنفس التطبيق ونسخته أحدث؟ */
+    @Suppress("DEPRECATION")
+    private fun validApk(f: File): Boolean = try {
+        if (f.length() < 100 * 1024) false
+        else {
+            val pi = act.packageManager.getPackageArchiveInfo(f.absolutePath, 0)
+            val code = if (pi == null) 0L else if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
+            pi != null && act.packageName == pi.packageName && code > curCode()
+        }
+    } catch (t: Throwable) { false }
+
+    private fun install(f: File) {
+        try {
+            if (!f.exists()) { toast("ملف التحديث مش موجود — جرّب تاني"); return }
+            if (Build.VERSION.SDK_INT >= 26 && !act.packageManager.canRequestPackageInstalls()) {
+                pendingInstall = f
+                toast("اسمح لـ A2R Link بتثبيت التحديثات وارجع")
+                act.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + act.packageName)))
+                return
+            }
+            val i = Intent(Intent.ACTION_VIEW)
+            val u: Uri
+            if (Build.VERSION.SDK_INT >= 24) {
+                u = UpdFiles.uriFor(f)
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } else {
+                try { f.setReadable(true, false); f.parentFile?.setExecutable(true, false); f.parentFile?.setReadable(true, false) } catch (x: Throwable) {}
+                u = Uri.fromFile(f)
+            }
+            i.setDataAndType(u, MIME)
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            act.startActivity(i)
+        } catch (t: Throwable) {
+            toast("مقدرتش أفتح التثبيت — هفتحلك اللينك في المتصفح")
+            openBrowser(apkUrl ?: WEB)
+        }
+    }
+
+    private fun openBrowser(url: String) {
+        try { act.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        catch (t: Throwable) {
+            try { act.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(pageUrl ?: WEB)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+            catch (t2: Throwable) { msg("افتح اللينك ده من المتصفح ونزّل التحديث:\n$WEB") }
+        }
+    }
+}
+
 class MainActivity : Activity() {
     private val GOLD = 0xFFE6B24A.toInt(); private val BG = 0xFF0E1015.toInt(); private val SURF = 0xFF181B22.toInt()
     private val SURF2 = 0xFF20242D.toInt(); private val MUTED = 0xFFBFC5D0.toInt(); private val OK = 0xFF4CD08A.toInt(); private val BAD = 0xFFFF6B6B.toInt()
@@ -1802,6 +2144,7 @@ class MainActivity : Activity() {
     private var nameEdit: EditText? = null
     private var summaryBox: LinearLayout? = null
     private var page = 0 // 1.6: 0 = الشاشة الرئيسية، 1 = الإعدادات (بعد كلمة السر)
+    private var upd: Upd? = null // تحديث التطبيق من GitHub
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -1818,6 +2161,8 @@ class MainActivity : Activity() {
         sv.addView(root)
         setContentView(sv)
         handleXferIntent(intent)
+        // تحديث: بيدوّر بهدوء مرة لما التطبيق يفتح، والسؤال بيظهر في الشاشة الرئيسية بس
+        upd = Upd(this).also { u -> u.canAsk = { page == 0 && !isFinishing }; u.onOpen() }
     }
 
     override fun onNewIntent(i: Intent?) { super.onNewIntent(i); handleXferIntent(i) }
@@ -1839,6 +2184,7 @@ class MainActivity : Activity() {
         // 1.6: الإعدادات بتتقفل لوحدها لو التطبيق فضل برّه أكتر من 3 دقايق
         if (page == 1 && System.currentTimeMillis() - Prot.lastUnlock > 3 * 60_000L) { page = 0; Prot.lock() }
         build()
+        upd?.onResume()
     }
 
     @Deprecated("Activity.onBackPressed")
@@ -2243,6 +2589,14 @@ class MainActivity : Activity() {
         })
         wc.addView(tv("لو نسيتها مفيش طريقة ترجّعها: الحل الوحيد مسح بيانات Link أو مسحه وتثبيته تاني، وده بيلغي الربط مع A2R Home. ولو «منع المسح» و«قفل صفحات الإعدادات» شغالين محدش يقدر يعمل كده غير بكلمة السر.", 12.5f, MUTED))
         root.addView(wc)
+
+        // التحديث
+        val uc = card()
+        uc.addView(tv("التحديث", 15f, Color.WHITE, true))
+        uc.addView(tv("النسخة اللي عندك: v" + (upd?.curName()?.ifEmpty { null } ?: VERSION), 13f, MUTED))
+        uc.addView(btn("دوّر على تحديث") { Prot.touch(); upd?.check(true) })
+        uc.addView(tv("بيسأل GitHub عن آخر نسخة بس. التثبيت دايمًا بيسألك الأول (شاشة التثبيت بتاعة أندرويد)، وبياناتك والربط مش بيتمسحوا.", 12.5f, MUTED))
+        root.addView(uc)
     }
 
     private fun renameDialog() {
