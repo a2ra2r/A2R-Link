@@ -197,6 +197,7 @@ jobs:
           PYX
           # 2) المانيفست — INTERNET هنا علشان السيرفر الصغير اللي A2R Home بيكلمه على واي فاي البيت بس
           #    (الكود بيرفض أي طلب مش من الشبكة الداخلية، ومش بيبعت أي حاجة للإنترنت). مفيش VPN خالص.
+          #    التحديث: بيسأل GitHub بس عن آخر Release (من غير أي بيانات) وبينزّل الـ APK — REQUEST_INSTALL_PACKAGES علشان يفتح شاشة التثبيت.
           cat > "$G/AndroidManifest.xml" <<'XML'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.a2r.link">
@@ -214,6 +215,8 @@ jobs:
               <uses-permission android:name="android.permission.READ_PHONE_STATE" android:maxSdkVersion="28"/>
               <!-- 1.5: حفظ الملفات المستلمة في Download/A2R على أندرويد 9 وأقدم (10 وأحدث بيستخدم MediaStore من غير صلاحية) -->
               <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>
+              <!-- التحديث من GitHub: بيفتح شاشة التثبيت بتاعة أندرويد (المستخدم هو اللي بيدوس «تثبيت») -->
+              <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
               <application
                   android:label="A2R Link"
                   android:icon="@mipmap/ic_launcher"
@@ -261,6 +264,12 @@ jobs:
                           <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
                       </intent-filter>
                   </receiver>
+                  <!-- التحديث: بيدّي شاشة التثبيت ملف الـ APK اللي اتنزّل (cache/upd) بس -->
+                  <provider
+                      android:name=".UpdFiles"
+                      android:authorities="com.a2r.link.upd"
+                      android:exported="false"
+                      android:grantUriPermissions="true" />
                   <receiver android:name=".BootReceiver" android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.BOOT_COMPLETED" />
@@ -295,7 +304,7 @@ jobs:
           fi
           test -f "$G/app.jar"
           # 4) class -> dex (R8 بيصغّر الحجم ويشيل اللي مش مستخدم)
-          printf '%s\n' '-keep class com.a2r.link.MainActivity { <init>(); }' '-keep class com.a2r.link.LinkService { <init>(); }' '-keep class com.a2r.link.SiteService { <init>(); }' '-keep class com.a2r.link.BootReceiver { <init>(); }' '-keep class com.a2r.link.AdminReceiver { <init>(); }' '-dontobfuscate' '-keepattributes SourceFile,LineNumberTable' '-dontwarn **' > "$G/rules.pro"
+          printf '%s\n' '-keep class com.a2r.link.MainActivity { <init>(); }' '-keep class com.a2r.link.LinkService { <init>(); }' '-keep class com.a2r.link.SiteService { <init>(); }' '-keep class com.a2r.link.BootReceiver { <init>(); }' '-keep class com.a2r.link.AdminReceiver { <init>(); }' '-keep class com.a2r.link.UpdFiles { <init>(); }' '-dontobfuscate' '-keepattributes SourceFile,LineNumberTable' '-dontwarn **' > "$G/rules.pro"
           java -cp "$BT/lib/d8.jar" com.android.tools.r8.R8 --release --min-api 21 --lib "$ANDROID_JAR" --pg-conf "$G/rules.pro" \
             --output "$G/dex" "$G/app.jar" "$KOTLINC_HOME/lib/kotlin-stdlib.jar"
           # 5) الموارد + الأيقونة
@@ -323,7 +332,7 @@ jobs:
           echo "$B" | grep -qiE "^(min)?sdkVersion:'21'" || { echo "::error::minSdk مش 21"; exit 1; }
           echo "$B" | grep -qi "BIND_VPN_SERVICE" && { echo "::error::VPN موجود!"; exit 1; } || true
           "$BT/aapt2" dump xmltree A2R-Link.apk --file AndroidManifest.xml | grep -q "AdminReceiver" || { echo "::error::AdminReceiver مش في المانيفست"; exit 1; }
-          PERMS=$(echo "$B" | grep -E "^uses-permission" | grep -vE "'android.permission.(INTERNET|ACCESS_NETWORK_STATE|ACCESS_WIFI_STATE|CHANGE_WIFI_MULTICAST_STATE|RECEIVE_BOOT_COMPLETED|FOREGROUND_SERVICE|FOREGROUND_SERVICE_SPECIAL_USE|POST_NOTIFICATIONS|PACKAGE_USAGE_STATS|QUERY_ALL_PACKAGES|READ_PHONE_STATE|WRITE_EXTERNAL_STORAGE|READ_EXTERNAL_STORAGE)'" || true)
+          PERMS=$(echo "$B" | grep -E "^uses-permission" | grep -vE "'android.permission.(INTERNET|ACCESS_NETWORK_STATE|ACCESS_WIFI_STATE|CHANGE_WIFI_MULTICAST_STATE|RECEIVE_BOOT_COMPLETED|FOREGROUND_SERVICE|FOREGROUND_SERVICE_SPECIAL_USE|POST_NOTIFICATIONS|PACKAGE_USAGE_STATS|QUERY_ALL_PACKAGES|READ_PHONE_STATE|WRITE_EXTERNAL_STORAGE|READ_EXTERNAL_STORAGE|REQUEST_INSTALL_PACKAGES)'" || true)
           [ -z "$PERMS" ] || { echo "::error::فيه صلاحيات زيادة: $PERMS"; exit 1; }
           SZ=$(du -h A2R-Link.apk | cut -f1)
           echo "### ✅ A2R Link 1.6.$VC — الحجم $SZ — Android 5 وأحدث — شبكة البيت بس، من غير VPN" >> "$GITHUB_STEP_SUMMARY"
