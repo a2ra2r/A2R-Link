@@ -3,6 +3,7 @@
 // وبيبعتهم لتطبيق A2R Home على واي فاي البيت بس (سيرفر صغير على بورت 47810 + كود ربط).
 // 1.5: نقل ملفات بين أجهزة A2R على نفس الواي فاي — عرض (اسم/حجم/مرسل) ← قبول/رفض ← النقل. المستلم بيتحفظ في Download/A2R.
 // مفيش VPN خالص، ومفيش أي اتصال بالإنترنت من التطبيق ده: بيرد بس على أجهزة الشبكة الداخلية.
+// 1.6: حماية — الإعدادات بكلمة سر (بتتعمل أول مرة تفتحها)، و«منع المسح» (مدير الجهاز) و«قفل صفحات الإعدادات» — كل واحدة بزرار لوحدها، مقفولين من الأول.
 // الأيقونة في آخر الملف (A2R-ASSETS) وملف build.yml بيطلعها وقت البناء.
 package com.a2r.link
 
@@ -15,6 +16,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.app.admin.DeviceAdminReceiver
+import android.app.admin.DevicePolicyManager
 import android.app.usage.NetworkStats
 import android.app.usage.NetworkStatsManager
 import android.app.usage.UsageEvents
@@ -28,6 +31,8 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
@@ -48,6 +53,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.telephony.TelephonyManager
 import android.text.InputType
+import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -62,6 +68,7 @@ import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -82,8 +89,10 @@ import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 
-const val VERSION = "1.5.3"
+const val VERSION = "1.6.1"
 const val HTTP_PORT = 47810
 const val UDP_PORT = 47811
 const val KEEP_DAYS = 62
@@ -231,11 +240,141 @@ object Pure {
         return FB_VIDEO_WORDS.any { w -> d == w || d.startsWith("$w,") || d.startsWith("$w ") || d.startsWith("$w،") || d.contains(", $w") && d.length < 40 }
     }
 
+    // ---------- 1.6: «قفل صفحات الإعدادات» — هل الشاشة دي صفحة بتقفل/تمسح A2R Link؟ ----------
+    /** تطبيقات الإعدادات اللي بنراقبها (لما الحماية شغالة بس) */
+    val GUARD_PKGS = setOf(
+        "com.android.settings", "com.samsung.accessibility", "com.samsung.android.accessibility",
+        "com.android.packageinstaller", "com.google.android.packageinstaller", "com.samsung.android.packageinstaller", "com.miui.packageinstaller",
+        "com.miui.securitycenter", "com.coloros.safecenter", "com.oplus.safecenter", "com.huawei.systemmanager",
+        "com.android.permissioncontroller", "com.google.android.permissioncontroller",
+    )
+
+    /** توحيد الكلام: حروف صغيرة، أ/إ/آ → ا، ى → ي، ة → ه، من غير تطويل/علامات تنصيص، مسافة واحدة */
+    fun gnorm(t: String): String {
+        val b = StringBuilder(t.length)
+        for (ch in t.lowercase(Locale.ROOT)) {
+            when (ch) {
+                'أ', 'إ', 'آ', 'ٱ' -> b.append('ا')
+                'ى' -> b.append('ي')
+                'ة' -> b.append('ه')
+                'ـ', '«', '»', '"', '“', '”', '\'', '\u200F', '\u200E', '\u200B' -> {}
+                '\u00A0' -> b.append(' ')
+                else -> b.append(ch)
+            }
+        }
+        return b.toString().replace(Regex("\\s+"), " ").trim()
+    }
+
+    const val G_LABEL = "a2r link"
+    /** كلام بيظهر في صفحة التطبيق/مسحه/مدير الجهاز/الوصول للاستخدام — مش في قوايم التطبيقات العادية */
+    private val G_KEYS = listOf(
+        // إيقاف إجباري
+        "force stop", "ايقاف اجباري", "فرض الايقاف", "فرض ايقاف", "ايقاف قسري", "ايقاف بالقوه", "اجبار علي الايقاف", "اجبار الايقاف",
+        // مسح التطبيق
+        "uninstall", "الغاء التثبيت", "الغاء تثبيت", "ازاله التثبيت", "ازاله تثبيت",
+        // مسح البيانات (بيمسح كلمة السر والربط)
+        "clear data", "clear storage", "clear all data", "مسح البيانات", "مسح التخزين", "مسح كل البيانات", "حذف البيانات", "مسح بيانات",
+        // مدير الجهاز
+        "deactivate", "الغاء التنشيط", "الغاء تنشيط", "ايقاف التنشيط", "device admin", "مشرف الجهاز", "مسؤول الجهاز", "مدير الجهاز",
+        // الوصول لبيانات الاستخدام (صفحة التطبيق نفسه)
+        "permit usage access", "allow usage access", "allow usage tracking", "السماح بالوصول الي بيانات الاستخدام", "السماح بتتبع الاستخدام",
+    )
+    /** تسهيل الاستخدام: الفعل واسم Link في نفس السطر («استخدام A2R Link — المواقع» / «إيقاف A2R Link — المواقع؟») */
+    private val G_ACC_VERBS = listOf("use", "stop", "turn off", "استخدام", "ايقاف", "ايقاف تشغيل", "تعطيل", "اختصار")
+
+    /** texts = كل الكلام اللي على الشاشة (text + contentDescription). true = صفحة بتقفل/تمسح Link */
+    fun guardHit(texts: Collection<String>): Boolean {
+        var label = false; var key = false
+        for (t0 in texts) {
+            val t = gnorm(t0)
+            if (t.isEmpty()) continue
+            val hasLabel = t.contains(G_LABEL)
+            if (hasLabel) {
+                label = true
+                // فعل + اسم Link في نفس السطر = صفحة/تأكيد تسهيل الاستخدام بتاع Link
+                val i = t.indexOf(G_LABEL)
+                val w = t.substring(0, i).trimEnd()
+                if (G_ACC_VERBS.any { v -> w == v || w.endsWith(" $v") }) return true
+                if (t.contains("shortcut") && i < 2) return true
+            }
+            if (!key && t.length <= 80 && G_KEYS.any { k -> t.contains(k) }) key = true
+            if (label && key) return true
+        }
+        return false
+    }
+
     /** عنوان الصفحة فوق = Reels/فيديو بالظبط */
     fun fbVideoTitle(text: String?): Boolean {
         val t = text?.trim()?.lowercase(Locale.ROOT) ?: return false
         return t in setOf("reels", "watch", "video", "ريلز", "فيديو", "الفيديو")
     }
+}
+
+// ====================== 1.6.1: قايمة كل التطبيقات المتسطّبة (لـ A2R Home علشان يختار منها في الحظر) ======================
+// بتطلع التطبيقات اللي ليها أيقونة في الشاشة الرئيسية بس (MAIN/LAUNCHER)، من غير Link والتطبيقات اللي عمرنا ما بنقفلها.
+// مفيش صلاحية جديدة (QUERY_ALL_PACKAGES موجودة من 1.1). القايمة متخزنة دقيقتين، والأيقونات 48px PNG في الرام.
+object InstalledApps {
+    private const val TTL = 2 * 60_000L
+    private const val MAX = 400
+    private const val ICON_PX = 48
+    @Volatile private var cache: JSONObject? = null
+    @Volatile private var at = 0L
+    private val icons = LinkedHashMap<String, String>()
+
+    fun list(c: Context): JSONObject {
+        val now = System.currentTimeMillis()
+        cache?.let { if (now - at < TTL) return it }
+        val pm = c.packageManager
+        val homes = try {
+            pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0).mapNotNull { it.activityInfo?.packageName }.toSet()
+        } catch (e: Exception) { emptySet() }
+        val seen = HashSet<String>()
+        val rows = ArrayList<Triple<String, String, Boolean>>()
+        try {
+            for (ri in pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)) {
+                val ai = ri.activityInfo?.applicationInfo ?: continue
+                val pkg = ai.packageName ?: continue
+                if (!seen.add(pkg)) continue
+                if (pkg == c.packageName || !Pure.pkgOk(pkg, homes)) continue
+                val n = try { pm.getApplicationLabel(ai).toString().trim() } catch (e: Exception) { pkg }
+                val sys = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0 && (ai.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+                rows.add(Triple(pkg, if (n.isEmpty()) pkg else n, sys))
+            }
+        } catch (e: Exception) {}
+        rows.sortWith(compareBy<Triple<String, String, Boolean>> { it.third }.thenBy { it.second.lowercase(Locale.ROOT) })
+        val a = JSONArray()
+        for (r in rows.take(MAX)) a.put(JSONObject().put("p", r.first).put("n", r.second).put("sys", r.third))
+        val o = JSONObject().put("apps", a).put("total", rows.size).put("at", now)
+        cache = o; at = now
+        return o
+    }
+
+    /** أيقونات لحد 40 تطبيق مرة واحدة: {p: PNG base64}. اللي مش متسطّب بيتساب */
+    fun icons(c: Context, pkgs: List<String>): JSONObject {
+        val out = JSONObject()
+        for (p in pkgs.take(40)) {
+            if (!Pure.pkgOk(p)) continue
+            val hit = synchronized(icons) { icons[p] }
+            if (hit != null) { out.put(p, hit); continue }
+            val b64 = try {
+                val d = c.packageManager.getApplicationIcon(p)
+                val bm = Bitmap.createBitmap(ICON_PX, ICON_PX, Bitmap.Config.ARGB_8888)
+                val cv = Canvas(bm)
+                d.setBounds(0, 0, ICON_PX, ICON_PX); d.draw(cv)
+                val bo = ByteArrayOutputStream()
+                bm.compress(Bitmap.CompressFormat.PNG, 100, bo); bm.recycle()
+                Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP)
+            } catch (e: Exception) { null } ?: continue
+            synchronized(icons) {
+                icons[p] = b64
+                while (icons.size > 500) { val k = icons.keys.first(); icons.remove(k) }
+            }
+            out.put(p, b64)
+        }
+        return out
+    }
+
+    fun invalidate() { cache = null }
 }
 
 // ====================== 1.4: قواعد الحظر من A2R Home ======================
@@ -335,6 +474,83 @@ object Cfg {
     fun writeJson(n: String, o: JSONObject) {
         val f = file(n); val tmp = File(dir, "$n.tmp")
         tmp.writeText(o.toString()); if (!tmp.renameTo(f)) { f.delete(); tmp.renameTo(f) }
+    }
+}
+
+// ====================== 1.6: الحماية ======================
+// كلمة السر بتتحفظ «بصمة» بس (PBKDF2 + ملح عشوائي) — مش بتتحفظ نفسها. مفيش «نسيت كلمة السر»:
+// لو اتنست، الحل الوحيد مسح بيانات Link أو مسحه وتثبيته تاني (وده بيلغي الربط مع A2R Home كمان).
+object Prot {
+    const val GRACE_MS = 2 * 60_000L   // بعد ما تفتح الإعدادات بكلمة السر: دقيقتين تقدر تدخل فيهم صفحات Link في إعدادات الموبايل
+    const val ITER = 20_000
+    @Volatile var lastUnlock = 0L
+
+    val hasPass: Boolean get() = !Cfg.p.getString("pw_hash", null).isNullOrEmpty()
+    val inGrace: Boolean get() = System.currentTimeMillis() - lastUnlock in 0 until GRACE_MS
+    fun touch() { lastUnlock = System.currentTimeMillis() }
+    fun lock() { lastUnlock = 0L }
+
+    /** «قفل صفحات الإعدادات» — مقفولة من الأول */
+    var guardOn: Boolean
+        get() = Cfg.p.getBoolean("prot_guard", false)
+        set(v) { Cfg.p.edit().putBoolean("prot_guard", v).apply(); Rules.hook?.invoke() }
+
+    private fun algo(): String = if (Build.VERSION.SDK_INT >= 26) "PBKDF2WithHmacSHA256" else "PBKDF2WithHmacSHA1"
+    private fun derive(pw: String, salt: ByteArray, iter: Int, alg: String): ByteArray {
+        val spec = PBEKeySpec(pw.toCharArray(), salt, iter, 256)
+        try { return SecretKeyFactory.getInstance(alg).generateSecret(spec).encoded } finally { spec.clearPassword() }
+    }
+    private fun b64(b: ByteArray) = android.util.Base64.encodeToString(b, android.util.Base64.NO_WRAP)
+    private fun unb64(s: String?): ByteArray = try { android.util.Base64.decode(s ?: "", android.util.Base64.NO_WRAP) } catch (e: Exception) { ByteArray(0) }
+
+    /** تقيلة شوية (PBKDF2) — تتنادى من Thread مش من الشاشة */
+    fun setPass(pw: String) {
+        val salt = ByteArray(16); SecureRandom().nextBytes(salt)
+        val alg = algo()
+        val h = derive(pw, salt, ITER, alg)
+        Cfg.p.edit().putString("pw_hash", b64(h)).putString("pw_salt", b64(salt)).putString("pw_alg", alg).putInt("pw_iter", ITER)
+            .putInt("pw_bad", 0).putLong("pw_lock", 0L).commit()
+    }
+
+    /** الوقت الباقي على القفل بعد محاولات غلط (مللي ثانية) */
+    fun lockLeft(): Long = maxOf(0L, Cfg.p.getLong("pw_lock", 0L) - System.currentTimeMillis())
+
+    /** تقيلة شوية — من Thread. true = صح */
+    fun check(pw: String): Boolean {
+        if (lockLeft() > 0) return false
+        val want = unb64(Cfg.p.getString("pw_hash", null))
+        val salt = unb64(Cfg.p.getString("pw_salt", null))
+        if (want.isEmpty() || salt.isEmpty()) return false
+        val got = try { derive(pw, salt, Cfg.p.getInt("pw_iter", ITER), Cfg.p.getString("pw_alg", null) ?: algo()) } catch (e: Exception) { ByteArray(0) }
+        val ok = got.isNotEmpty() && MessageDigest.isEqual(got, want)
+        if (ok) Cfg.p.edit().putInt("pw_bad", 0).putLong("pw_lock", 0L).apply()
+        else {
+            val bad = Cfg.p.getInt("pw_bad", 0) + 1
+            val e = Cfg.p.edit().putInt("pw_bad", bad)
+            // 5 غلط → دقيقة، كل 5 بعدهم الضعف (لحد نص ساعة)
+            if (bad % 5 == 0) e.putLong("pw_lock", System.currentTimeMillis() + minOf(30 * 60_000L, 60_000L shl minOf(5, bad / 5 - 1)))
+            e.apply()
+        }
+        return ok
+    }
+
+    fun adminComp(c: Context) = ComponentName(c, AdminReceiver::class.java)
+    fun adminOn(c: Context): Boolean = try {
+        (c.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager).isAdminActive(adminComp(c))
+    } catch (e: Exception) { false }
+    fun adminOff(c: Context) {
+        try { (c.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager).removeActiveAdmin(adminComp(c)) } catch (e: Exception) {}
+    }
+}
+
+/** «منع المسح»: طول ما ده شغال، أندرويد مش بيسمح يتمسح A2R Link غير لما يتقفل الأول (من إعدادات Link بكلمة السر) */
+class AdminReceiver : DeviceAdminReceiver() {
+    override fun onDisableRequested(context: Context, intent: Intent): CharSequence =
+        "لو قفلت دي، A2R Link ممكن يتمسح من الجهاز. المفروض تتقفل من إعدادات A2R Link بكلمة السر."
+    override fun onEnabled(context: Context, intent: Intent) { Ui.changed() }
+    override fun onDisabled(context: Context, intent: Intent) {
+        try { Cfg.init(context); Cfg.p.edit().putLong("admin_off_at", System.currentTimeMillis()).apply() } catch (e: Exception) {}
+        Ui.changed()
     }
 }
 
@@ -1137,6 +1353,8 @@ object Server {
                 else { Rules.load(); val h = Rules.apply(j); send(o, 200, JSONObject().put("ok", true).put("h", h).put("access", Perm.access(c))) }
             }
             path == "/rules" -> { Rules.load(); send(o, 200, Rules.json().put("access", Perm.access(c))) }
+            path == "/apps" -> send(o, 200, InstalledApps.list(c))
+            path == "/appicons" -> send(o, 200, JSONObject().put("icons", InstalledApps.icons(c, (q["p"] ?: "").split(',').map { it.trim() }.filter { it.isNotEmpty() })))
             path == "/unpair" && method == "POST" -> { Cfg.removeToken(headers["x-a2r-token"] ?: ""); send(o, 200, JSONObject().put("ok", true)) }
             else -> send(o, 404, JSONObject().put("error", "no_route"))
         }
@@ -1261,6 +1479,7 @@ class LinkService : Service() {
     private val h = Handler(Looper.getMainLooper())
     private var mlock: WifiManager.MulticastLock? = null
     private var netRx: BroadcastReceiver? = null
+    private var pkgRx: BroadcastReceiver? = null
     private val tick = object : Runnable {
         override fun run() {
             Thread { try { Usage.snapshot(this@LinkService) } catch (e: Exception) {}; dailyPrune() }.start()
@@ -1286,6 +1505,15 @@ class LinkService : Service() {
         }
         @Suppress("DEPRECATION")
         registerReceiver(netRx, IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION))
+        // 1.6.1: تطبيق اتسطّب/اتمسح → قايمة التطبيقات تتعمل من جديد في الطلب الجاي
+        pkgRx = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) { InstalledApps.invalidate() }
+        }
+        try {
+            registerReceiver(pkgRx, IntentFilter().apply {
+                addAction(Intent.ACTION_PACKAGE_ADDED); addAction(Intent.ACTION_PACKAGE_REMOVED); addAction(Intent.ACTION_PACKAGE_CHANGED); addDataScheme("package")
+            })
+        } catch (e: Exception) {}
         h.post(tick)
     }
 
@@ -1294,6 +1522,7 @@ class LinkService : Service() {
     override fun onDestroy() {
         h.removeCallbacks(tick)
         try { unregisterReceiver(netRx) } catch (e: Exception) {}
+        try { pkgRx?.let { unregisterReceiver(it) } } catch (e: Exception) {}
         try { mlock?.release() } catch (e: Exception) {}
         Server.stop()
         Sites.flush()
@@ -1371,6 +1600,7 @@ class SiteService : AccessibilityService() {
             val want = LinkedHashSet<String>(Browsers.IDS.keys)
             for (p in Rules.apps) if (Pure.pkgOk(p, launchers)) want.add(p)
             if (Rules.fbv) want.addAll(Pure.FB_PKGS)
+            if (Prot.guardOn) want.addAll(Pure.GUARD_PKGS) // 1.6: «قفل صفحات الإعدادات»
             val i = serviceInfo ?: return
             val cur = i.packageNames?.toSet()
             if (cur == want) return
@@ -1394,6 +1624,11 @@ class SiteService : AccessibilityService() {
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {
         val pkg = e?.packageName?.toString() ?: return
         val now = System.currentTimeMillis()
+        // 0) 1.6: صفحة في إعدادات الموبايل بتقفل/تمسح A2R Link → الشاشة الرئيسية (إلا لو الإعدادات اتفتحت بكلمة السر من دقيقتين)
+        if (pkg in Pure.GUARD_PKGS) {
+            if (Prot.guardOn && !Prot.inGrace) guard(e, pkg, now)
+            return
+        }
         // 1) تطبيق محظور: أول ما يبان → الشاشة الرئيسية
         if (pkg in Rules.apps && Pure.pkgOk(pkg, launchers)) {
             if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || now - lastAct > 2500) {
@@ -1432,6 +1667,32 @@ class SiteService : AccessibilityService() {
         } finally {
             @Suppress("DEPRECATION") try { root.recycle() } catch (x: Exception) {}
         }
+    }
+
+    private var lastGuard = 0L
+    /** 1.6: بيقرا الكلام اللي على الشاشة (لحد 600 عنصر) ولو صفحة Link (إيقاف إجباري/مسح/مسح البيانات/تسهيل الاستخدام/مدير الجهاز) → Home */
+    private fun guard(e: AccessibilityEvent, pkg: String, now: Long) {
+        if (e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && now - lastGuard < 600) return
+        lastGuard = now
+        val texts = ArrayList<String>()
+        try { for (t in e.text) if (t != null) texts.add(t.toString()) } catch (x: Exception) {}
+        e.contentDescription?.let { texts.add(it.toString()) }
+        val root = try { rootInActiveWindow } catch (x: Exception) { null }
+        if (root != null) try {
+            val q = ArrayDeque<AccessibilityNodeInfo>(); q.add(root)
+            var seen = 0
+            while (q.isNotEmpty() && seen < 600) {
+                val n = q.removeFirst(); seen++
+                n.text?.let { texts.add(it.toString()) }
+                n.contentDescription?.let { texts.add(it.toString()) }
+                for (k in 0 until n.childCount) { val ch = try { n.getChild(k) } catch (x: Exception) { null }; if (ch != null) q.add(ch) }
+            }
+        } catch (x: Exception) {
+        } finally { @Suppress("DEPRECATION") try { root.recycle() } catch (x: Exception) {} }
+        if (!Pure.guardHit(texts)) return
+        if (cool("guard:$pkg", now, 1200)) return
+        performGlobalAction(GLOBAL_ACTION_HOME)
+        say("الصفحة دي مقفولة — افتح إعدادات A2R Link بكلمة السر الأول")
     }
 
     private fun stillOn(pkg: String, host: String) {
@@ -1540,6 +1801,7 @@ class MainActivity : Activity() {
     private lateinit var root: LinearLayout
     private var nameEdit: EditText? = null
     private var summaryBox: LinearLayout? = null
+    private var page = 0 // 1.6: 0 = الشاشة الرئيسية، 1 = الإعدادات (بعد كلمة السر)
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -1572,7 +1834,18 @@ class MainActivity : Activity() {
         build()
     }
 
-    override fun onResume() { super.onResume(); Ui.hook = { build() }; build() }
+    override fun onResume() {
+        super.onResume(); Ui.hook = { build() }
+        // 1.6: الإعدادات بتتقفل لوحدها لو التطبيق فضل برّه أكتر من 3 دقايق
+        if (page == 1 && System.currentTimeMillis() - Prot.lastUnlock > 3 * 60_000L) { page = 0; Prot.lock() }
+        build()
+    }
+
+    @Deprecated("Activity.onBackPressed")
+    override fun onBackPressed() {
+        if (page == 1) { page = 0; Prot.lock(); build(); return }
+        @Suppress("DEPRECATION") super.onBackPressed()
+    }
     override fun onPause() { super.onPause(); Ui.hook = null }
 
     private fun tv(t: String, size: Float = 14f, color: Int = Color.WHITE, bold: Boolean = false, center: Boolean = false): TextView =
@@ -1633,6 +1906,7 @@ class MainActivity : Activity() {
 
     private fun build() {
         root.removeAllViews()
+        if (page == 1) { if (Prot.hasPass) { buildSettings(); return } else page = 0 }
         // العنوان + ⋮
         val top = LinearLayout(this); top.orientation = LinearLayout.HORIZONTAL; top.gravity = Gravity.CENTER_VERTICAL
         val head = LinearLayout(this); head.orientation = LinearLayout.VERTICAL; head.gravity = Gravity.CENTER_HORIZONTAL
@@ -1805,15 +2079,170 @@ class MainActivity : Activity() {
         setOnClickListener { on() }
     }
 
+    // 1.6: ⋮ فيها «الإعدادات» بس — الاسم وكود الربط والحماية كلهم جوه الإعدادات بكلمة السر
     private fun showMenu(anchor: View) {
         val pm = android.widget.PopupMenu(this, anchor)
-        pm.menu.add(0, 1, 0, "تغيير الاسم")
-        pm.menu.add(0, 2, 1, "كود الربط (A2R Home والأجهزة القريبة)")
+        pm.menu.add(0, 1, 0, "⚙ الإعدادات 🔒")
         pm.setOnMenuItemClickListener { mi ->
-            when (mi.itemId) { 1 -> renameDialog(); 2 -> codeDialog() }
+            when (mi.itemId) { 1 -> openSettings() }
             true
         }
         pm.show()
+    }
+
+    // ---------- 1.6: الإعدادات بكلمة سر ----------
+    private fun passField(h: String): EditText = EditText(this).apply {
+        hint = h; setHintTextColor(0x80FFFFFF.toInt()); setTextColor(Color.WHITE)
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        textDirection = View.TEXT_DIRECTION_LOCALE
+        background = GradientDrawable().apply { setColor(SURF2); cornerRadius = dp(14).toFloat() }
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+    }
+
+    private fun dlgBox(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL; layoutDirection = View.LAYOUT_DIRECTION_RTL; setPadding(dp(18), dp(8), dp(18), 0)
+    }
+
+    private fun openSettings() {
+        if (!Prot.hasPass) { newPassDialog(null) { page = 1; Prot.touch(); build() }; return }
+        askPassDialog("الإعدادات مقفولة", "اكتب كلمة السر") { page = 1; Prot.touch(); build() }
+    }
+
+    /** أول مرة (old == null) أو تغيير كلمة السر (old = القديمة اللي اتأكدت) */
+    private fun newPassDialog(old: String?, done: () -> Unit) {
+        val box = dlgBox()
+        box.addView(tv(if (old == null) "أول مرة تفتح الإعدادات: اعمل كلمة سر (4 حروف/أرقام على الأقل). هتتطلب كل مرة تفتح الإعدادات.\nلو نسيتها مفيش طريقة ترجّعها." else "اكتب كلمة السر الجديدة مرتين", 13f, MUTED))
+        val a = passField("كلمة السر"); val b = passField("اكتبها تاني")
+        box.addView(a); box.addView(b)
+        val d = android.app.AlertDialog.Builder(this).setTitle(if (old == null) "اعمل كلمة سر للإعدادات" else "كلمة سر جديدة").setView(box)
+            .setPositiveButton("حفظ", null).setNegativeButton("إلغاء", null).create()
+        d.setOnShowListener {
+            val ok = d.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+            ok.setOnClickListener {
+                val p1 = a.text.toString(); val p2 = b.text.toString()
+                when {
+                    p1.length < 4 -> toast("كلمة السر لازم 4 حروف/أرقام على الأقل")
+                    p1 != p2 -> toast("الكلمتين مش زي بعض")
+                    old != null && p1 == old -> toast("دي نفس كلمة السر القديمة")
+                    else -> {
+                        ok.isEnabled = false
+                        Thread {
+                            val good = try { Prot.setPass(p1); true } catch (e: Exception) { false }
+                            runOnUiThread {
+                                ok.isEnabled = true
+                                if (good) { try { d.dismiss() } catch (e: Exception) {}; toast(if (old == null) "اتعملت ✓" else "كلمة السر اتغيرت ✓"); done() }
+                                else toast("مقدرتش أحفظها — جرّب تاني")
+                            }
+                        }.start()
+                    }
+                }
+            }
+        }
+        d.show()
+    }
+
+    private fun waitTxt(ms: Long): String = if (ms < 60_000L) "${(ms + 999) / 1000} ثانية" else "${(ms + 59_999) / 60_000} دقيقة"
+
+    private fun askPassDialog(title: String, msg: String, done: (String) -> Unit) {
+        val left = Prot.lockLeft()
+        if (left > 0) { toast("محاولات غلط كتير — استنى " + waitTxt(left)); return }
+        val box = dlgBox()
+        box.addView(tv(msg, 13f, MUTED))
+        val a = passField("كلمة السر"); box.addView(a)
+        val d = android.app.AlertDialog.Builder(this).setTitle(title).setView(box)
+            .setPositiveButton("فتح", null).setNegativeButton("إلغاء", null).create()
+        d.setOnShowListener {
+            val ok = d.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+            ok.setOnClickListener {
+                val p = a.text.toString()
+                if (p.isEmpty()) { toast("اكتب كلمة السر"); return@setOnClickListener }
+                ok.isEnabled = false
+                Thread {
+                    val good = Prot.check(p)
+                    runOnUiThread {
+                        ok.isEnabled = true
+                        when {
+                            good -> { try { d.dismiss() } catch (e: Exception) {}; done(p) }
+                            Prot.lockLeft() > 0 -> { try { d.dismiss() } catch (e: Exception) {}; toast("محاولات غلط كتير — استنى " + waitTxt(Prot.lockLeft())) }
+                            else -> { a.setText(""); toast("كلمة السر غلط") }
+                        }
+                    }
+                }.start()
+            }
+        }
+        d.show()
+    }
+
+    private fun protRow(box: LinearLayout, on: Boolean, title: String, why: String, onTap: () -> Unit, note: String? = null) {
+        val row = LinearLayout(this); row.orientation = LinearLayout.VERTICAL
+        row.setPadding(0, dp(8), 0, dp(8))
+        row.addView(tv((if (on) "✓  " else "○  ") + title + (if (on) " — شغالة" else " — مقفولة"), 15f, if (on) OK else Color.WHITE, true))
+        row.addView(tv(why, 12.5f, MUTED))
+        if (note != null) row.addView(tv(note, 12.5f, BAD, true))
+        row.addView(btn(if (on) "اقفلها" else "شغّلها", !on) { Prot.touch(); onTap() })
+        box.addView(row)
+    }
+
+    private fun buildSettings() {
+        Prot.touch()
+        val top = LinearLayout(this); top.orientation = LinearLayout.HORIZONTAL; top.gravity = Gravity.CENTER_VERTICAL
+        val t = tv("⚙ الإعدادات", 24f, GOLD, true)
+        t.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        top.addView(t)
+        val lockB = btn("🔒 قفل ورجوع") { page = 0; Prot.lock(); build() }
+        lockB.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        top.addView(lockB)
+        root.addView(top)
+
+        // الجهاز
+        val dc = card()
+        dc.addView(tv("الجهاز", 15f, Color.WHITE, true))
+        dc.addView(tv("الاسم: " + Cfg.name, 13f, MUTED))
+        dc.addView(btn("تغيير الاسم") { Prot.touch(); renameDialog() })
+        val n = Cfg.tokens().length()
+        dc.addView(tv("مربوط مع A2R Home: $n " + (if (n == 1) "موبايل" else "موبايلات"), 13f, if (n > 0) OK else MUTED))
+        dc.addView(btn("كود الربط (A2R Home)") { Prot.touch(); codeDialog() })
+        root.addView(dc)
+
+        // الحماية
+        val pc = card()
+        pc.addView(tv("الحماية", 15f, Color.WHITE, true))
+        pc.addView(tv("كل واحدة بزرار لوحدها على الجهاز ده. على موبايل عليه تطبيق بنك أو محفظة: لو حاجة عملت مشكلة اقفلها هنا.", 12.5f, MUTED))
+        val adm = Prot.adminOn(this)
+        protRow(pc, adm, "منع المسح",
+            "طول ما دي شغالة، الموبايل مش هيسمح يتمسح A2R Link غير لما تتقفل الأول. نادرًا تطبيق بنك بيعترض عليها — لو حصل اقفلها على الجهاز ده.",
+            {
+                if (Prot.adminOn(this)) {
+                    Prot.adminOff(this); toast("اتقفلت — Link ينفع يتمسح عادي دلوقتي")
+                    Handler(Looper.getMainLooper()).postDelayed({ build() }, 600)
+                } else {
+                    try {
+                        startActivityForResult(Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+                            .putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, Prot.adminComp(this))
+                            .putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION, "علشان A2R Link ميتمسحش من الجهاز ده غير بكلمة سر الإعدادات. مش بيقفل الشاشة ولا بيمسح أي حاجة."), 78)
+                    } catch (e: Exception) { toast("الموبايل ده مش بيدعم «مدير الجهاز»") }
+                }
+            })
+        val acc = Perm.access(this)
+        protRow(pc, Prot.guardOn, "قفل صفحات الإعدادات",
+            "لو حد فتح صفحة A2R Link في إعدادات الموبايل (إيقاف إجباري، إلغاء التثبيت، مسح البيانات، تسهيل الاستخدام، مدير الجهاز، الوصول لبيانات الاستخدام) بيرجع للشاشة الرئيسية. " +
+                "لما تفتح الإعدادات هنا بكلمة السر، بتاخد دقيقتين تقدر تدخل فيهم الصفحات دي عادي. بتستخدم نفس «تسهيل الاستخدام — المواقع» اللي شغال أصلاً، من غير صلاحية جديدة.",
+            { Prot.guardOn = !Prot.guardOn; build() },
+            if (Prot.guardOn && !acc) "✗ مش شغالة دلوقتي: لازم «تسهيل الاستخدام — المواقع» يبقى مفعّل" else null)
+        if (!acc) pc.addView(permBtn("افتح تسهيل الاستخدام") { Prot.touch(); open(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
+        pc.addView(tv("لو Link وقف أو اتقفل وهو على واي فاي البيت، A2R Home بيبعتلك إشعار «A2R Link مش شغال على …» — إشعار بس، من غير حظر.", 12.5f, MUTED))
+        root.addView(pc)
+
+        // كلمة السر
+        val wc = card()
+        wc.addView(tv("كلمة السر", 15f, Color.WHITE, true))
+        wc.addView(btn("غيّر كلمة السر") {
+            Prot.touch()
+            askPassDialog("غيّر كلمة السر", "اكتب كلمة السر القديمة") { old -> newPassDialog(old) { build() } }
+        })
+        wc.addView(tv("لو نسيتها مفيش طريقة ترجّعها: الحل الوحيد مسح بيانات Link أو مسحه وتثبيته تاني، وده بيلغي الربط مع A2R Home. ولو «منع المسح» و«قفل صفحات الإعدادات» شغالين محدش يقدر يعمل كده غير بكلمة السر.", 12.5f, MUTED))
+        root.addView(wc)
     }
 
     private fun renameDialog() {
