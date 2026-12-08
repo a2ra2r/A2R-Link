@@ -249,6 +249,18 @@ jobs:
                       </intent-filter>
                       <meta-data android:name="android.accessibilityservice" android:resource="@xml/site_service" />
                   </service>
+                  <!-- 1.6: «منع المسح» — مدير جهاز من غير أي صلاحيات (مش بيقفل الشاشة ولا بيمسح حاجة)، بيتشغّل من إعدادات Link بس -->
+                  <receiver
+                      android:name=".AdminReceiver"
+                      android:label="A2R Link"
+                      android:description="@string/admin_desc"
+                      android:permission="android.permission.BIND_DEVICE_ADMIN"
+                      android:exported="true">
+                      <meta-data android:name="android.app.device_admin" android:resource="@xml/device_admin" />
+                      <intent-filter>
+                          <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+                      </intent-filter>
+                  </receiver>
                   <receiver android:name=".BootReceiver" android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.BOOT_COMPLETED" />
@@ -260,6 +272,21 @@ jobs:
           </manifest>
           XML
           sed -i 's/^          //' "$G/AndroidManifest.xml"
+          # 1.6: ملفات «منع المسح» (مدير الجهاز من غير صلاحيات + وصفه)
+          mkdir -p "$G/res/xml" "$G/res/values"
+          cat > "$G/res/xml/device_admin.xml" <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <device-admin xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-policies />
+          </device-admin>
+          XML
+          cat > "$G/res/values/admin.xml" <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="admin_desc">علشان A2R Link ميتمسحش من الجهاز غير بكلمة سر إعدادات Link. مش بيقفل الشاشة ولا بيمسح أي حاجة.</string>
+          </resources>
+          XML
+          sed -i 's/^          //' "$G/res/xml/device_admin.xml" "$G/res/values/admin.xml"
           # 3) Kotlin -> class
           set -o pipefail
           if ! "$KOTLINC_HOME/bin/kotlinc" "$G/src/MainActivity.kt" -cp "$ANDROID_JAR" -no-reflect -jvm-target 1.8 -nowarn -d "$G/app.jar" 2>&1 | tee "$G/kotlinc.log"; then
@@ -268,13 +295,13 @@ jobs:
           fi
           test -f "$G/app.jar"
           # 4) class -> dex (R8 بيصغّر الحجم ويشيل اللي مش مستخدم)
-          printf '%s\n' '-keep class com.a2r.link.MainActivity { <init>(); }' '-keep class com.a2r.link.LinkService { <init>(); }' '-keep class com.a2r.link.SiteService { <init>(); }' '-keep class com.a2r.link.BootReceiver { <init>(); }' '-dontobfuscate' '-keepattributes SourceFile,LineNumberTable' '-dontwarn **' > "$G/rules.pro"
+          printf '%s\n' '-keep class com.a2r.link.MainActivity { <init>(); }' '-keep class com.a2r.link.LinkService { <init>(); }' '-keep class com.a2r.link.SiteService { <init>(); }' '-keep class com.a2r.link.BootReceiver { <init>(); }' '-keep class com.a2r.link.AdminReceiver { <init>(); }' '-dontobfuscate' '-keepattributes SourceFile,LineNumberTable' '-dontwarn **' > "$G/rules.pro"
           java -cp "$BT/lib/d8.jar" com.android.tools.r8.R8 --release --min-api 21 --lib "$ANDROID_JAR" --pg-conf "$G/rules.pro" \
             --output "$G/dex" "$G/app.jar" "$KOTLINC_HOME/lib/kotlin-stdlib.jar"
           # 5) الموارد + الأيقونة
           "$BT/aapt2" compile --dir "$G/res" -o "$G/res.zip"
           "$BT/aapt2" link -o "$G/base.apk" -I "$ANDROID_JAR" --manifest "$G/AndroidManifest.xml" \
-            --min-sdk-version 21 --target-sdk-version 34 --version-code "$VC" --version-name "1.5.$VC" "$G/res.zip"
+            --min-sdk-version 21 --target-sdk-version 34 --version-code "$VC" --version-name "1.6.$VC" "$G/res.zip"
           cp "$G/base.apk" "$G/unsigned.apk"
           (cd "$G/dex" && zip -q -X ../unsigned.apk classes*.dex)
           "$BT/zipalign" -p -f 4 "$G/unsigned.apk" "$G/aligned.apk"
@@ -295,21 +322,22 @@ jobs:
           echo "$B" | grep -iE "^package:|sdkVersion|application-label:|uses-permission|native-code" || true
           echo "$B" | grep -qiE "^(min)?sdkVersion:'21'" || { echo "::error::minSdk مش 21"; exit 1; }
           echo "$B" | grep -qi "BIND_VPN_SERVICE" && { echo "::error::VPN موجود!"; exit 1; } || true
+          "$BT/aapt2" dump xmltree A2R-Link.apk --file AndroidManifest.xml | grep -q "AdminReceiver" || { echo "::error::AdminReceiver مش في المانيفست"; exit 1; }
           PERMS=$(echo "$B" | grep -E "^uses-permission" | grep -vE "'android.permission.(INTERNET|ACCESS_NETWORK_STATE|ACCESS_WIFI_STATE|CHANGE_WIFI_MULTICAST_STATE|RECEIVE_BOOT_COMPLETED|FOREGROUND_SERVICE|FOREGROUND_SERVICE_SPECIAL_USE|POST_NOTIFICATIONS|PACKAGE_USAGE_STATS|QUERY_ALL_PACKAGES|READ_PHONE_STATE|WRITE_EXTERNAL_STORAGE|READ_EXTERNAL_STORAGE)'" || true)
           [ -z "$PERMS" ] || { echo "::error::فيه صلاحيات زيادة: $PERMS"; exit 1; }
           SZ=$(du -h A2R-Link.apk | cut -f1)
-          echo "### ✅ A2R Link 1.5.$VC — الحجم $SZ — Android 5 وأحدث — شبكة البيت بس، من غير VPN" >> "$GITHUB_STEP_SUMMARY"
+          echo "### ✅ A2R Link 1.6.$VC — الحجم $SZ — Android 5 وأحدث — شبكة البيت بس، من غير VPN" >> "$GITHUB_STEP_SUMMARY"
           echo "- توقيع الـ APK: \`$GOT\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK (Artifacts)
         uses: actions/upload-artifact@v4
         with:
-          name: A2R-Link-1.5.${{ github.run_number }}
+          name: A2R-Link-1.6.${{ github.run_number }}
           path: A2R-Link.apk
 
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.5.${{ github.run_number }}
-          name: A2R Link v1.5.${{ github.run_number }}
+          tag_name: v1.6.${{ github.run_number }}
+          name: A2R Link v1.6.${{ github.run_number }}
           files: A2R-Link.apk
