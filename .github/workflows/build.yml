@@ -215,6 +215,14 @@ jobs:
               <uses-permission android:name="android.permission.READ_PHONE_STATE" android:maxSdkVersion="28"/>
               <!-- 1.5: حفظ الملفات المستلمة في Download/A2R على أندرويد 9 وأقدم (10 وأحدث بيستخدم MediaStore من غير صلاحية) -->
               <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>
+              <!-- 1.7: اختيار الصور/الفيديوهات جوه التطبيق (إرسال) — أندرويد 12 وأقدم: قراية التخزين، 13+: الصور والفيديو بس، 14+: «صور مختارة» -->
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
+              <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
+              <uses-permission android:name="android.permission.READ_MEDIA_VIDEO"/>
+              <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED"/>
+              <!-- 1.7: النقل ميقفش لما الشاشة تطفي + كارت «طلب نقل ملفات» بيظهر على الشاشة كلها -->
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
               <!-- التحديث من GitHub: بيفتح شاشة التثبيت بتاعة أندرويد (المستخدم هو اللي بيدوس «تثبيت») -->
               <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
               <application
@@ -332,7 +340,7 @@ jobs:
           echo "$B" | grep -qiE "^(min)?sdkVersion:'21'" || { echo "::error::minSdk مش 21"; exit 1; }
           echo "$B" | grep -qi "BIND_VPN_SERVICE" && { echo "::error::VPN موجود!"; exit 1; } || true
           "$BT/aapt2" dump xmltree A2R-Link.apk --file AndroidManifest.xml | grep -q "AdminReceiver" || { echo "::error::AdminReceiver مش في المانيفست"; exit 1; }
-          PERMS=$(echo "$B" | grep -E "^uses-permission" | grep -vE "'android.permission.(INTERNET|ACCESS_NETWORK_STATE|ACCESS_WIFI_STATE|CHANGE_WIFI_MULTICAST_STATE|RECEIVE_BOOT_COMPLETED|FOREGROUND_SERVICE|FOREGROUND_SERVICE_SPECIAL_USE|POST_NOTIFICATIONS|PACKAGE_USAGE_STATS|QUERY_ALL_PACKAGES|READ_PHONE_STATE|WRITE_EXTERNAL_STORAGE|READ_EXTERNAL_STORAGE|REQUEST_INSTALL_PACKAGES)'" || true)
+          PERMS=$(echo "$B" | grep -E "^uses-permission" | grep -vE "'android.permission.(INTERNET|ACCESS_NETWORK_STATE|ACCESS_WIFI_STATE|CHANGE_WIFI_MULTICAST_STATE|RECEIVE_BOOT_COMPLETED|FOREGROUND_SERVICE|FOREGROUND_SERVICE_SPECIAL_USE|POST_NOTIFICATIONS|PACKAGE_USAGE_STATS|QUERY_ALL_PACKAGES|READ_PHONE_STATE|WRITE_EXTERNAL_STORAGE|READ_EXTERNAL_STORAGE|REQUEST_INSTALL_PACKAGES|READ_MEDIA_IMAGES|READ_MEDIA_VIDEO|READ_MEDIA_VISUAL_USER_SELECTED|WAKE_LOCK|USE_FULL_SCREEN_INTENT)'" || true)
           [ -z "$PERMS" ] || { echo "::error::فيه صلاحيات زيادة: $PERMS"; exit 1; }
           SZ=$(du -h A2R-Link.apk | cut -f1)
           echo "### ✅ A2R Link 1.6.$VC — الحجم $SZ — Android 5 وأحدث — شبكة البيت بس، من غير VPN" >> "$GITHUB_STEP_SUMMARY"
