@@ -70,6 +70,8 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.DatagramPacket
@@ -880,71 +882,41 @@ object Perm {
     fun battery(c: Context): Boolean = Build.VERSION.SDK_INT < 23 || (c.getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(c.packageName)
 }
 
-// ====================== السيرفر (شبكة البيت بس) ======================
-// ====================== نقل الملفات بين أجهزة A2R (1.5) ======================
-// كل عملية خطوتين: المرسل يبعت «عرض» (اسم الملف + حجمه + اسم المرسل) → المستقبل يضغط قبول/رفض → لو اتقبل بس البايتات بتتنقل.
-// رفض = مفيش بايتات بتتبعت خالص. الربط بكود الـ 6 أرقام مرة واحدة (نفس /pair ممدود للطرفين). المستلم بيتحفظ في Download/A2R.
-// البروتوكول (نفس اللي A2R Home بيكلمه كـ peer على بورته):
-//   POST /file/offer  {name, size, from}  ← من غير توكن (LAN بس) ← الرد بعد قرار المستقبل: {accept:true, id, key} أو {accept:false}
-//   POST /file?id=..&key=..&name=..  (بايتات الملف، content-length = size) ← مرة واحدة للعرض المقبول بس
-object Xfer {
-    const val CH = "xfer"
-    const val OFFER_WAIT_MS = 100_000L
+// ====================== X2-PURE-BEGIN — نقل الملفات 2 (منطق صافي من غير أندرويد — عليه اختبارات) ======================
+// بروتوكول 2 (1.7): طلب واحد لملفات كتير + قبول واحد، إلغاء من الطرفين، كمّل من مكانه، فولدر كامل، «اقبل دايمًا»، طابور طلبات.
+//   POST /x2/offer   {from, fid, files:[{n, r, s, fp}], tt?}            ← رد على طول {id, pk, state}
+//   GET  /x2/status?id&pk                                               ← {state, pos, left, key?, have:[..], trust?}
+//   POST /x2/data?id&key&i&off   (البايتات من off لحد آخر الملف i)     ← لازم off = اللي وصل عند المستقبل
+//   POST /x2/cancel?id&pk                                               ← المرسل لغى
+// «اقبل دايمًا» مربوطة بـ id الجهاز المرسل الثابت (fid) + سر (tt) بيتعمل وقت أول قبول — مش بالاسم ولا بالـ IP.
+// الأجهزة القديمة (1.6.x) لسه بتتكلم /file/offer و /file — المرسل بيعرف الفرق من حقل xv في /hello.
+object XP {
+    const val XV = 2
+    const val CAPS = "multi,cancel,resume,folder,trust,queue"
+    const val MAX_FILES = 2000
     const val MAX_FILE = 8L * 1024 * 1024 * 1024
+    const val MAX_BODY = 512 * 1024
+    const val ASK_MS = 100_000L        // الطلب بيترفض لوحده بعد 100 ثانية من غير رد
+    const val V1_HOLD_MS = 100_000L    // الجهاز القديم بيستنى الرد على نفس الاتصال (115 ثانية) — لازم نرد قبلها
+    const val QUEUE_MS = 10 * 60_000L  // أقصى وقت في الطابور
+    const val IDLE_MS = 30 * 60_000L   // طلب مقبول ومفيش بايتات بقاله 30 دقيقة = خلص
+    const val GONE_MS = 30_000L        // المرسل بطّل يسأل وهو مستني = مشي
+    const val KEEP_MS = 3 * 60_000L    // الطلبات اللي خلصت بتفضل 3 دقايق علشان المرسل يعرف النتيجة
+    const val MAX_WAITING = 12
+    private val rnd = java.security.SecureRandom()
 
-    class Offer(val id: String, val from: String, val fName: String, val size: Long, val addr: String, val key: String) {
-        val latch = CountDownLatch(1)
-        val created = System.currentTimeMillis()
-        @Volatile var accept = false
-    }
+    fun hex(n: Int): String { val b = ByteArray(n); rnd.nextBytes(b); return b.joinToString("") { String.format("%02x", it) } }
+    private fun dig(alg: String, s: String): String =
+        MessageDigest.getInstance(alg).digest(s.toByteArray(Charsets.UTF_8)).joinToString("") { String.format("%02x", it) }
+    fun sha1(s: String) = dig("SHA-1", s)
+    fun sha256(s: String) = dig("SHA-256", s)
+    fun safeEq(a: String, b: String): Boolean = MessageDigest.isEqual(a.toByteArray(), b.toByteArray())
 
-    class Peer(val id: String, val name: String, val host: String, val port: Int)
+    private val BAD_CH = Regex("[\\x00-\\x1f\\x7f\"*:|<>?\\\\/]")
 
-    private val lock = Any()
-    private var cur: Offer? = null // عرض واحد واقف في نفس الوقت
-    private val accepted = HashMap<String, Offer>()
-    @Volatile var lastStatus = ""
-
-    fun pending(): Offer? = synchronized(lock) { cur }
-
-    /** نقطة السيرفر: يسجّل العرض، يطلع إشعار قبول/رفض، ويستنى القرار (أو 100 ثانية). null = فيه عرض واقف. */
-    fun offerWait(c: Context, from: String, fName: String, size: Long, addr: String): Offer? {
-        val o = synchronized(lock) {
-            if (cur != null) null else {
-                val now = System.currentTimeMillis()
-                val it = accepted.entries.iterator()
-                while (it.hasNext()) { if (now - it.next().value.created > 10 * 60_000L) it.remove() } // تنضيف عروض اتقبلت ومجهاش وراها نقل
-                val x = Offer(Cfg.hex(6), from.take(40), sanitize(fName), size, addr, Cfg.hex(12))
-                cur = x; x
-            }
-        } ?: return null
-        notifyOffer(c, o)
-        Ui.changed()
-        try { o.latch.await(OFFER_WAIT_MS, TimeUnit.MILLISECONDS) } catch (e: Exception) {}
-        synchronized(lock) { if (cur === o) cur = null }
-        Ui.changed()
-        if (o.accept) synchronized(lock) { accepted[o.id] = o }
-        return o
-    }
-
-    /** قرار المستقبل (من الإشعار أو من زرار الشاشة). */
-    fun resolve(id: String, yes: Boolean) {
-        val o = synchronized(lock) { cur } ?: return
-        if (o.id != id) return
-        o.accept = yes
-        o.latch.countDown()
-    }
-
-    /** النقل بيستهلك العرض المقبول مرة واحدة (نفس الجهاز + نفس المفتاح). */
-    fun takeAccepted(id: String, key: String, addr: String): Offer? {
-        val o = synchronized(lock) { accepted.remove(id) } ?: return null
-        if (o.addr != addr || !Pure.safeEq(o.key, key)) return null
-        return o
-    }
-
-    // ---------- أسماء الملفات ----------
-    fun sanitize(n0: String): String {
-        var n = n0.substringAfterLast('/').substringAfterLast('\\').replace(Regex("[\\x00-\\x1f\"*:|<>?]"), "").trim().trim('.')
+    /** اسم ملف آمن (من غير مسار) */
+    fun cleanName(n0: String?): String {
+        var n = (n0 ?: "").replace('\\', '/').substringAfterLast('/').replace(BAD_CH, "").trim().trim('.').trim()
         if (n.isEmpty()) n = "file"
         if (n.length > 90) {
             val dot = n.lastIndexOf('.')
@@ -953,181 +925,1203 @@ object Xfer {
         return n
     }
 
-    fun mimeOf(name: String): String = when (name.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
-        "jpg", "jpeg" -> "image/jpeg"; "png" -> "image/png"; "gif" -> "image/gif"; "webp" -> "image/webp"
-        "mp4" -> "video/mp4"; "mkv" -> "video/x-matroska"; "webm" -> "video/webm"; "3gp" -> "video/3gpp"; "mov" -> "video/quicktime"
-        "mp3" -> "audio/mpeg"; "m4a" -> "audio/mp4"; "aac" -> "audio/aac"; "ogg" -> "audio/ogg"; "wav" -> "audio/wav"
-        "pdf" -> "application/pdf"; "txt" -> "text/plain"; "apk" -> "application/vnd.android.package-archive"; "zip" -> "application/zip"
-        else -> "application/octet-stream"
+    /** مسار الفولدر جوه Download/A2R: «..» = مرفوض (null)، «.» والفاضي بيتشالوا، 8 مستويات و200 حرف بالكتير */
+    fun cleanRel(r0: String?): String? {
+        if (r0.isNullOrEmpty()) return ""
+        if (r0.length > 1000) return null
+        val out = ArrayList<String>()
+        for (raw in r0.replace('\\', '/').split('/')) {
+            val t = raw.trim()
+            if (t.isEmpty() || t == ".") continue
+            if (t.replace(" ", "").all { it == '.' } && t.contains("..")) return null
+            var s = t.replace(BAD_CH, "").trim().trim('.').trim()
+            if (s.isEmpty()) continue
+            if (s.length > 60) s = s.take(60).trim()
+            out.add(s)
+        }
+        if (out.size > 8) return null
+        val j = out.joinToString("/")
+        return if (j.length > 200) null else j
     }
 
-    private fun nameTaken(c: Context, nm: String): Boolean {
+    fun cleanFrom(s: String?): String = (s ?: "").replace(Regex("[\\x00-\\x1f\\x7f]"), " ").trim().take(30).ifEmpty { "جهاز" }
+    fun cleanId(s: String?): String { val t = (s ?: "").trim(); return if (t.matches(Regex("[0-9A-Za-z_-]{4,64}"))) t else "" }
+
+    fun partKey(fid: String, rel: String, name: String, size: Long, fp: String) = sha1("$fid|$rel|$name|$size|$fp")
+
+    fun fmtBytes(b: Long): String = when {
+        b < 1024 -> "$b B"
+        b < 1024L * 1024 -> String.format(Locale.ROOT, "%.1f KB", b / 1024.0)
+        b < 1024L * 1024 * 1024 -> String.format(Locale.ROOT, "%.1f MB", b / 1048576.0)
+        else -> String.format(Locale.ROOT, "%.2f GB", b / 1073741824.0)
+    }
+    fun fmtSpeed(bps: Double): String = if (bps <= 0) "—" else fmtBytes(bps.toLong()) + "/s"
+    fun fmtEta(sec: Long): String {
+        if (sec < 0) return "--:--"
+        val s = minOf(sec, 359_999L)
+        return if (s >= 3600) String.format(Locale.ROOT, "%d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60) else String.format(Locale.ROOT, "%02d:%02d", s / 60, s % 60)
+    }
+
+    fun dec(s: String): String = try { java.net.URLDecoder.decode(s, "UTF-8") } catch (e: Exception) { s }
+    fun enc(s: String): String = try { java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20") } catch (e: Exception) { s }
+
+    class Req(val method: String, val target: String, val path: String, val q: Map<String, String>, val headers: Map<String, String>, val len: Long)
+
+    private fun readLine(i: InputStream): String? {
+        val sb = StringBuilder()
+        while (true) {
+            val b = i.read()
+            if (b < 0) return if (sb.isEmpty()) null else sb.toString()
+            if (b == '\n'.code) return sb.toString().trimEnd('\r')
+            sb.append(b.toChar())
+            if (sb.length > 8192) return null
+        }
+    }
+
+    /** أول سطر + الهيدرز (الطلب نفسه بيتقرا بعدين) */
+    fun readHead(i: InputStream): Req? {
+        val first = readLine(i) ?: return null
+        val parts = first.split(' ')
+        if (parts.size < 2) return null
+        val headers = HashMap<String, String>()
+        var count = 0
+        while (true) {
+            val l = readLine(i) ?: break
+            if (l.isEmpty()) break
+            if (++count > 100) return null
+            val j = l.indexOf(':'); if (j > 0) headers[l.substring(0, j).trim().lowercase(Locale.ROOT)] = l.substring(j + 1).trim()
+        }
+        val target = parts[1]
+        val path = target.substringBefore('?')
+        val q = HashMap<String, String>()
+        if (target.contains('?')) for (kv in target.substringAfter('?').split('&')) { val a = kv.split('=', limit = 2); if (a.size == 2) q[dec(a[0])] = dec(a[1]) }
+        return Req(parts[0], target, path, q, headers, headers["content-length"]?.toLongOrNull() ?: 0L)
+    }
+
+    fun resp(code: Int, j: JSONObject): ByteArray {
+        val b = j.toString().toByteArray(Charsets.UTF_8)
+        val st = when (code) { 200 -> "OK"; 400 -> "Bad Request"; 401 -> "Unauthorized"; 403 -> "Forbidden"; 404 -> "Not Found"; 409 -> "Conflict"; 413 -> "Too Large"; else -> "Error" }
+        val h = "HTTP/1.1 $code $st\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${b.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        return h.toByteArray() + b
+    }
+
+    fun readBody(i: InputStream, n: Int): ByteArray {
+        val body = ByteArray(n); var got = 0
+        while (got < n) { val r = i.read(body, got, n - got); if (r < 0) break; got += r }
+        return if (got == n) body else body.copyOf(got)
+    }
+}
+
+/** ملف جوه طلب وارد */
+class XFile(val n: String, val r: String, val s: Long, val fp: String) {
+    var pk = ""
+    @Volatile var have = 0L
+    @Volatile var done = false
+    @Volatile var savedName = ""
+    @Volatile var uri = ""
+}
+
+/** الحفظ (أندرويد: MediaStore في Download/A2R — الاختبارات: فولدر عادي). الملف الناقص بيفضل علشان «كمّل» */
+interface XStore {
+    fun partSize(pk: String): Long                    // -1 = مفيش جزء محفوظ
+    fun open(pk: String, f: XFile, off: Long): OutputStream  // الكتابة من off (اللي بعده بيتشال)
+    fun finish(pk: String, f: XFile): Pair<String, String>   // (الاسم النهائي، uri)
+    fun drop(pk: String)
+    fun canWrite(): Boolean
+}
+
+interface XHost {
+    fun now(): Long
+    fun changed()
+    fun ask(o: XIn)
+    fun progress(o: XIn)
+    fun finished(o: XIn)
+    fun trusted(): JSONObject
+    fun saveTrusted(o: JSONObject)
+}
+
+/** طلب وارد */
+class XIn(val id: String, val pk: String, val key: String, val fid: String, val from: String, val ip: String,
+          val files: List<XFile>, val v1: Boolean, val created: Long) {
+    @Volatile var state = "queued"   // queued, asking, accepted, rejected, expired, cancelled, done, failed
+    @Volatile var askAt = 0L
+    @Volatile var lastSeen = created
+    @Volatile var trustTok: String? = null
+    @Volatile var auto = false
+    @Volatile var busy = false
+    @Volatile var cancelFlag = false
+    @Volatile var endAt = 0L
+    @Volatile var why = ""
+    @Volatile var startAt = 0L
+    @Volatile var speed = 0.0
+    @Volatile var startGot = 0L
+    private var lastB = -1L
+    private var lastT = 0L
+    val total: Long = files.fold(0L) { a, f -> a + f.s }
+    val latch = CountDownLatch(1)
+    fun got(): Long = files.fold(0L) { a, f -> a + minOf(f.have, f.s) }
+    fun doneCount(): Int = files.count { it.done }
+    fun deadline(): Long = if (v1) minOf(askAt + XP.ASK_MS, created + XP.V1_HOLD_MS) else askAt + XP.ASK_MS
+    fun waiting() = state == "queued" || state == "asking"
+    fun ended() = state != "queued" && state != "asking" && state != "accepted"
+    fun rate(now: Long) {
+        val g = got()
+        if (lastB < 0) { lastB = g; lastT = now; return }
+        val dt = now - lastT
+        if (dt >= 500) { val inst = (g - lastB) * 1000.0 / dt; speed = if (speed <= 0) inst else speed * 0.6 + inst * 0.4; lastB = g; lastT = now }
+    }
+    fun etaSec(): Long = if (speed <= 1) -1 else ((total - got()) / speed).toLong()
+}
+
+/** المستقبل: الطابور + القرار + استقبال البايتات */
+class XRecv(val store: XStore, val host: XHost) {
+    private val lock = Any()
+    private val list = ArrayList<XIn>()
+
+    fun snapshot(): List<XIn> = synchronized(lock) { ArrayList(list) }
+    fun asking(): XIn? = synchronized(lock) { list.firstOrNull { it.state == "asking" } }
+    fun get(id: String): XIn? = synchronized(lock) { list.firstOrNull { it.id == id } }
+    fun queuedCount(): Int = synchronized(lock) { list.count { it.state == "queued" } }
+
+    private fun err(code: Int, e: String) = Pair(code, JSONObject().put("error", e))
+
+    /** /x2/offer */
+    fun offer(j: JSONObject, ip: String): Pair<Int, JSONObject> {
+        val fa = j.optJSONArray("files") ?: return err(400, "bad_files")
+        if (fa.length() == 0 || fa.length() > XP.MAX_FILES) return err(400, "bad_files")
+        val fid = XP.cleanId(j.optString("fid"))
+        val files = ArrayList<XFile>()
+        val seen = HashSet<String>()
+        for (k in 0 until fa.length()) {
+            val f = fa.optJSONObject(k) ?: return err(400, "bad_files")
+            val s = f.optLong("s", -1)
+            if (s < 0 || s > XP.MAX_FILE) return err(400, "bad_size")
+            val r = XP.cleanRel(f.optString("r", "")) ?: return err(400, "bad_path")
+            val n = XP.cleanName(f.optString("n"))
+            val xf = XFile(n, r, s, f.optString("fp").take(64))
+            var pk = XP.partKey(fid.ifEmpty { "anon-" + ip }, r, n, s, xf.fp)
+            if (fid.isEmpty()) pk = XP.sha1(pk + XP.hex(4)) // من غير id ثابت: مفيش كمّل بين طلبين
+            while (!seen.add(pk)) pk = XP.sha1(pk + "#")
+            xf.pk = pk
+            files.add(xf)
+        }
+        val now = host.now()
+        val o = XIn(XP.hex(6), XP.hex(12), XP.hex(16), fid, XP.cleanFrom(j.optString("from")), ip, files, false, now)
+        val tt = j.optString("tt")
+        val tr = if (fid.isNotEmpty()) host.trusted().optJSONObject(fid) else null
+        if (tr != null && tt.length >= 16 && XP.safeEq(tr.optString("h"), XP.sha256(tt))) { o.auto = true; accept(o, now) }
+        synchronized(lock) {
+            if (!o.auto && list.count { it.waiting() } >= XP.MAX_WAITING) return err(503, "queue_full")
+            list.add(o)
+        }
+        tick()
+        return Pair(200, JSONObject().put("id", o.id).put("pk", o.pk).put("state", o.state).put("xv", XP.XV))
+    }
+
+    /** طلب من جهاز قديم (1.6.x): ملف واحد، والرد بيستنى القرار على نفس الاتصال */
+    fun offerV1(from: String, name: String, size: Long, ip: String): XIn? {
+        val now = host.now()
+        val f = XFile(XP.cleanName(name), "", size, "")
+        f.pk = "v1-" + XP.hex(10)
+        val o = XIn(XP.hex(6), XP.hex(12), XP.hex(12), "", from, ip, listOf(f), true, now)
+        synchronized(lock) {
+            if (list.count { it.waiting() } >= XP.MAX_WAITING) return null
+            list.add(o)
+        }
+        tick()
+        while (o.waiting()) {
+            try { o.latch.await(1000, TimeUnit.MILLISECONDS) } catch (e: Exception) {}
+            tick()
+        }
+        return o
+    }
+
+    private fun accept(o: XIn, now: Long) {
+        for (f in o.files) {
+            val ps = if (o.v1) -1 else store.partSize(f.pk)
+            if (ps > f.s) { store.drop(f.pk); f.have = 0 } else f.have = maxOf(0L, ps)
+            // ملف فاضي (0 بايت): مفيش بايتات هتيجي — بيتعمل على طول
+            if (f.s == 0L && !f.done) try { store.open(f.pk, f, 0).close(); val (nm, u) = store.finish(f.pk, f); f.savedName = nm; f.uri = u; f.done = true } catch (e: Exception) {}
+        }
+        o.state = "accepted"; o.lastSeen = now
+        o.startGot = o.got()
+    }
+
+    /** قرار المستقبل */
+    fun decide(id: String, yes: Boolean, trust: Boolean = false): Boolean {
+        val o = get(id) ?: return false
+        val now = host.now()
+        synchronized(lock) {
+            if (o.state != "asking" && o.state != "queued") return false
+            if (yes) {
+                accept(o, now)
+                if (trust && o.fid.isNotEmpty() && !o.v1) {
+                    val tok = XP.hex(24)
+                    val t = host.trusted()
+                    t.put(o.fid, JSONObject().put("n", o.from).put("h", XP.sha256(tok)).put("at", now))
+                    host.saveTrusted(t)
+                    o.trustTok = tok
+                }
+            } else { o.state = "rejected"; o.endAt = now }
+        }
+        o.latch.countDown()
+        if (!yes) host.finished(o)
+        tick()
+        host.changed()
+        return true
+    }
+
+    /** /x2/status */
+    fun status(id: String, pk: String, ip: String): Pair<Int, JSONObject> {
+        val o = get(id) ?: return err(404, "gone")
+        if (!XP.safeEq(o.pk, pk) || o.ip != ip) return err(403, "bad_key")
+        o.lastSeen = host.now()
+        tick()
+        val r = JSONObject().put("state", o.state)
+        if (o.state == "queued") r.put("pos", synchronized(lock) { list.filter { it.waiting() }.indexOf(o) })
+        if (o.state == "asking") r.put("left", maxOf(0L, o.deadline() - host.now()))
+        if (o.state == "accepted" || o.state == "done") {
+            r.put("key", o.key)
+            val h = JSONArray(); for (f in o.files) h.put(if (f.done) f.s else f.have); r.put("have", h)
+            o.trustTok?.let { r.put("trust", it) }
+            if (o.auto) r.put("auto", true)
+        }
+        if (o.why.isNotEmpty()) r.put("why", o.why)
+        return Pair(200, r)
+    }
+
+    /** /x2/data و /file القديمة: البايتات بتتكتب على التخزين على طول (مش في الذاكرة) */
+    fun data(id: String, key: String, i: Int, off: Long, ip: String, inp: InputStream, len: Long): Pair<Int, JSONObject> {
+        val o = get(id) ?: return err(404, "gone")
+        if (o.ip != ip || !XP.safeEq(o.key, key)) return err(403, "no_offer")
+        if (o.state != "accepted") return Pair(409, JSONObject().put("error", "state").put("state", o.state))
+        val f = o.files.getOrNull(i) ?: return err(400, "bad_index")
+        if (f.done) return Pair(200, JSONObject().put("ok", true).put("have", f.s).put("done", true))
+        if (off != f.have) return Pair(409, JSONObject().put("error", "offset").put("have", f.have))
+        if (len < 0 || off + len > f.s || (o.v1 && len != f.s)) return err(400, "bad_length")
+        if (!store.canWrite()) return err(403, "no_storage_perm")
+        synchronized(lock) { if (o.busy) return err(409, "busy"); o.busy = true }
+        var out: OutputStream? = null
+        try {
+            val now0 = host.now()
+            if (o.startAt == 0L) o.startAt = now0
+            o.lastSeen = now0
+            o.trustTok = null // اتسلّم مع المفتاح
+            out = store.open(f.pk, f, off)
+            val buf = ByteArray(64 * 1024)
+            var got = 0L
+            var lastP = 0L
+            while (got < len) {
+                if (o.cancelFlag) throw java.io.IOException("cancelled")
+                val r = inp.read(buf, 0, minOf(buf.size.toLong(), len - got).toInt())
+                if (r < 0) break
+                out.write(buf, 0, r)
+                got += r
+                f.have = off + got
+                val now = host.now()
+                o.lastSeen = now
+                if (now - lastP >= 300) { lastP = now; o.rate(now); host.progress(o) }
+            }
+            out.close(); out = null
+            if (got < len) {
+                if (o.v1) { store.drop(f.pk); f.have = 0; fail(o, "short") }
+                return err(400, "short")
+            }
+            if (f.have == f.s) {
+                val (nm, u) = store.finish(f.pk, f)
+                f.savedName = nm; f.uri = u; f.done = true
+                if (o.files.all { it.done }) { o.state = "done"; o.endAt = host.now(); host.finished(o) }
+            }
+            o.rate(host.now()); host.progress(o)
+            return Pair(200, JSONObject().put("ok", true).put("have", f.have).put("done", f.done).put("name", f.savedName))
+        } catch (e: Exception) {
+            try { out?.close() } catch (x: Exception) {}
+            if (o.cancelFlag) return Pair(409, JSONObject().put("error", "state").put("state", "cancelled"))
+            if (o.v1) { store.drop(f.pk); f.have = 0; fail(o, "io") }
+            return err(500, "save_failed")
+        } finally {
+            o.busy = false
+            if (o.cancelFlag) dropParts(o)
+            host.changed()
+        }
+    }
+
+    private fun fail(o: XIn, why: String) { if (!o.ended()) { o.state = "failed"; o.why = why; o.endAt = host.now(); host.finished(o) } }
+
+    private fun dropParts(o: XIn) { for (f in o.files) if (!f.done) { try { store.drop(f.pk) } catch (e: Exception) {}; f.have = 0 } }
+
+    /** إلغاء: by = "sender" (من /x2/cancel) أو "me" (المستقبل) */
+    fun cancel(id: String, by: String, pk: String? = null, ip: String? = null): Pair<Int, JSONObject> {
+        val o = get(id) ?: return err(404, "gone")
+        if (pk != null && (!XP.safeEq(o.pk, pk) || o.ip != ip)) return err(403, "bad_key")
+        if (!o.ended()) {
+            o.cancelFlag = true
+            o.state = "cancelled"; o.why = by; o.endAt = host.now()
+            o.latch.countDown()
+            if (!o.busy) dropParts(o)
+            host.finished(o)
+        }
+        tick(); host.changed()
+        return Pair(200, JSONObject().put("ok", true).put("state", o.state))
+    }
+
+    /** الطابور والمواعيد — كل ثانية تقريبًا وكل طلب */
+    fun tick() {
+        val now = host.now()
+        var newAsk: XIn? = null
+        val ended = ArrayList<XIn>()
+        synchronized(lock) {
+            for (o in list) {
+                when (o.state) {
+                    "queued" -> when {
+                        !o.v1 && now - o.lastSeen > XP.GONE_MS -> { o.state = "cancelled"; o.why = "sender_gone" }
+                        now - o.created > XP.QUEUE_MS -> o.state = "expired"
+                        o.v1 && now - o.created > XP.V1_HOLD_MS -> { o.state = "expired"; o.why = "busy" }
+                    }
+                    "asking" -> when {
+                        !o.v1 && now - o.lastSeen > XP.GONE_MS -> { o.state = "cancelled"; o.why = "sender_gone" }
+                        now >= o.deadline() -> { o.state = "expired"; o.why = "no_answer" }
+                    }
+                    "accepted" -> if (!o.busy && o.files.all { it.done }) o.state = "done"
+                        else if (!o.busy && now - o.lastSeen > XP.IDLE_MS) { o.state = "expired"; o.why = "idle" }
+                }
+                if (o.ended() && o.endAt == 0L) { o.endAt = now; o.latch.countDown(); ended.add(o) }
+            }
+            list.removeAll { it.ended() && now - it.endAt > XP.KEEP_MS }
+            if (list.none { it.state == "asking" }) {
+                val q = list.firstOrNull { it.state == "queued" }
+                if (q != null) { q.state = "asking"; q.askAt = now; newAsk = q }
+            }
+        }
+        for (o in ended) host.finished(o)
+        newAsk?.let { host.ask(it); host.changed() }
+        if (ended.isNotEmpty()) host.changed()
+    }
+}
+
+/** مسارات نقل الملفات (السيرفر الحقيقي والاختبارات بيستخدموا نفس الكود). بترجع false لو المسار مش بتاعها */
+object XRoutes {
+    fun isUpload(r: XP.Req) = r.method == "POST" && (r.path == "/file" || r.path == "/x2/data")
+
+    fun handle(rx: XRecv, r: XP.Req, inp: InputStream, out: OutputStream, ip: String, fromSuffix: Boolean = true): Boolean {
+        fun send(p: Pair<Int, JSONObject>) { out.write(XP.resp(p.first, p.second)); out.flush() }
+        when (r.path) {
+            "/x2/offer" -> {
+                if (r.method != "POST") { send(Pair(405, JSONObject().put("error", "method"))); return true }
+                if (r.len <= 0 || r.len > XP.MAX_BODY) { send(Pair(413, JSONObject().put("error", "too_big"))); return true }
+                val j = try { JSONObject(String(XP.readBody(inp, r.len.toInt()), Charsets.UTF_8)) } catch (e: Exception) { null }
+                send(if (j == null) Pair(400, JSONObject().put("error", "bad_json")) else rx.offer(j, ip))
+            }
+            "/x2/status" -> send(rx.status(r.q["id"] ?: "", r.q["pk"] ?: "", ip))
+            "/x2/cancel" -> send(rx.cancel(r.q["id"] ?: "", "sender", r.q["pk"] ?: "", ip))
+            "/x2/data" -> {
+                val i = r.q["i"]?.toIntOrNull() ?: -1
+                val off = r.q["off"]?.toLongOrNull() ?: -1L
+                if (r.method != "POST" || i < 0 || off < 0) { send(Pair(400, JSONObject().put("error", "bad_req"))); return true }
+                send(rx.data(r.q["id"] ?: "", r.q["key"] ?: "", i, off, ip, inp, r.len))
+            }
+            "/file/offer" -> {
+                if (r.method != "POST" || r.len > 64 * 1024) { send(Pair(400, JSONObject().put("error", "bad_req"))); return true }
+                val j = try { JSONObject(String(XP.readBody(inp, r.len.toInt()), Charsets.UTF_8)) } catch (e: Exception) { JSONObject() }
+                val size = j.optLong("size", -1)
+                if (size <= 0 || size > XP.MAX_FILE) { send(Pair(400, JSONObject().put("error", "bad_size"))); return true }
+                var from = XP.cleanFrom(j.optString("from"))
+                if (fromSuffix && ip.isNotEmpty()) from = "$from ($ip)"
+                val o = rx.offerV1(from, j.optString("name"), size, ip)
+                when {
+                    o == null || (o.state == "expired" && o.why == "busy") -> send(Pair(409, JSONObject().put("error", "busy")))
+                    o.state == "accepted" -> send(Pair(200, JSONObject().put("accept", true).put("id", o.id).put("key", o.key)))
+                    else -> send(Pair(200, JSONObject().put("accept", false)))
+                }
+            }
+            "/file" -> {
+                if (r.method != "POST") return false
+                if (r.len <= 0 || r.len > XP.MAX_FILE) { send(Pair(411, JSONObject().put("error", "bad_length"))); return true }
+                val p = rx.data(r.q["id"] ?: "", r.q["key"] ?: "", 0, 0, ip, inp, r.len)
+                send(if (p.first == 403 && p.second.optString("error") == "no_offer") p
+                     else if (p.first == 200) Pair(200, JSONObject().put("ok", true).put("name", p.second.optString("name")))
+                     else if (p.first == 400 && p.second.optString("error") == "bad_length") Pair(400, JSONObject().put("error", "size_mismatch"))
+                     else p)
+            }
+            else -> return false
+        }
+        return true
+    }
+}
+
+/** ملف هيتبعت */
+interface XSrc {
+    val n: String; val r: String; val s: Long; val fp: String
+    fun open(): InputStream
+}
+
+class XPeer(val id: String, val name: String, val host: String, val port: Int, val xv: Int, val kind: String) {
+    fun json(): JSONObject = JSONObject().put("id", id).put("name", name).put("host", host).put("port", port).put("xv", xv).put("kind", kind)
+    companion object {
+        fun of(j: JSONObject?): XPeer? {
+            j ?: return null
+            val h = j.optString("host"); if (h.isEmpty()) return null
+            return XPeer(j.optString("id"), j.optString("name", "جهاز"), h, j.optInt("port", 47810), j.optInt("xv", 0), j.optString("kind", "link"))
+        }
+        /** رد /hello أو UDP → جهاز (null = مش جهاز بيستقبل ملفات) */
+        fun fromHello(j: JSONObject, host: String, myId: String): XPeer? {
+            val a = j.optString("a2r")
+            if (a != "link" && a != "pc") return null
+            val id = j.optString("id")
+            if (id.isEmpty() || id == myId) return null
+            if (a == "pc" && j.optInt("xv", 0) < 2) return null // كمبيوتر قديم مبيستقبلش من Link
+            return XPeer(id, j.optString("name", "جهاز").ifEmpty { "جهاز" }.take(40), host, j.optInt("port", 47810), j.optInt("xv", 0), a)
+        }
+    }
+}
+
+/** شغلانة إرسال (طلب واحد لكل الملفات) — بتشتغل على ثريد */
+class XJob(val peer: XPeer, val src: List<XSrc>, val myId: String, val myName: String, val trustTok: String?,
+           val now: () -> Long = { System.currentTimeMillis() }) {
+    val id = XP.hex(5)
+    @Volatile var state = "new"  // offering, waiting, sending, done, rejected, expired, failed, cancelled, partial
+    @Volatile var pos = -1
+    @Volatile var left = 0L
+    @Volatile var cur = -1
+    @Volatile var speed = 0.0
+    @Volatile var err = ""
+    @Volatile var why = ""
+    @Volatile var newTrust: String? = null
+    @Volatile var auto = false
+    @Volatile var v1 = false
+    @Volatile var startAt = 0L
+    @Volatile var endAt = 0L
+    @Volatile private var cancelled = false
+    @Volatile private var conn: HttpURLConnection? = null
+    val sent = LongArray(src.size)
+    val fileOk = BooleanArray(src.size)
+    val fileErr = arrayOfNulls<String>(src.size)
+    val total: Long = src.fold(0L) { a, s -> a + s.s }
+    var onChange: ((XJob) -> Unit)? = null
+    var connect: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection }
+    var pollMs = 1000L
+    var retryWaits = longArrayOf(1000, 2000, 3000, 4000, 5000)
+    private var oid = ""; private var opk = ""; private var okey = ""
+    private var lastB = -1L; private var lastT = 0L; private var lastN = 0L
+    var startGot = 0L
+
+    fun got(): Long { var t = 0L; for (x in sent) t += x; return t }
+    fun doneCount() = fileOk.count { it }
+    fun active() = state == "new" || state == "offering" || state == "waiting" || state == "sending"
+    fun etaSec(): Long = if (speed <= 1) -1 else ((total - got()) / speed).toLong()
+
+    fun cancel() { cancelled = true; try { conn?.disconnect() } catch (e: Exception) {} }
+
+    private fun ping(force: Boolean = false) {
+        val t = now()
+        val g = got()
+        if (lastB < 0) { lastB = g; lastT = t }
+        else if (t - lastT >= 500) { val inst = (g - lastB) * 1000.0 / (t - lastT); speed = if (speed <= 0) inst else speed * 0.6 + inst * 0.4; lastB = g; lastT = t }
+        if (force || t - lastN >= 250) { lastN = t; try { onChange?.invoke(this) } catch (e: Exception) {} }
+    }
+
+    private class R(val code: Int, val j: JSONObject)
+
+    private fun http(method: String, path: String, body: ByteArray?, readTimeout: Int): R? {
+        var u: HttpURLConnection? = null
+        try {
+            u = connect(URL("http://${peer.host}:${peer.port}$path"))
+            conn = u
+            u.connectTimeout = 6000; u.readTimeout = readTimeout; u.requestMethod = method; u.useCaches = false
+            if (body != null) {
+                u.doOutput = true
+                u.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                u.setFixedLengthStreamingMode(body.size)
+                u.outputStream.use { it.write(body) }
+            }
+            val code = u.responseCode
+            val inp = try { if (code in 200..299) u.inputStream else u.errorStream } catch (e: Exception) { null }
+            val txt = inp?.use { it.readBytes().toString(Charsets.UTF_8) } ?: "{}"
+            return R(code, try { JSONObject(txt) } catch (e: Exception) { JSONObject() })
+        } catch (e: Exception) {
+            return null
+        } finally { try { u?.disconnect() } catch (e: Exception) {}; conn = null }
+    }
+
+    fun run() {
+        startAt = now()
+        try {
+            if (peer.xv >= 2) runV2() else runV1()
+        } catch (e: Exception) {
+            if (cancelled) state = "cancelled" else { state = "failed"; if (err.isEmpty()) err = e.message ?: e.javaClass.simpleName }
+        }
+        if (cancelled && state != "done") state = "cancelled"
+        endAt = now()
+        ping(true)
+    }
+
+    private fun stop(st: String, e: String = ""): Boolean { state = st; if (e.isNotEmpty()) err = e; return false }
+
+    private fun runV2() {
+        state = "offering"; ping(true)
+        val fa = JSONArray()
+        for (s in src) fa.put(JSONObject().put("n", s.n).put("r", s.r).put("s", s.s).put("fp", s.fp))
+        val body = JSONObject().put("from", myName).put("fid", myId).put("files", fa).put("xv", XP.XV)
+        if (!trustTok.isNullOrEmpty()) body.put("tt", trustTok)
+        val r = http("POST", "/x2/offer", body.toString().toByteArray(Charsets.UTF_8), 15_000)
+        if (cancelled) { state = "cancelled"; return }
+        if (r == null) { stop("failed", "no_reply"); return }
+        if (r.code == 404 && r.j.optString("error") == "no_route") { v1 = true; runV1(); return }
+        if (r.code == 503) { stop("failed", "queue_full"); return }
+        if (r.code != 200) { stop("failed", "offer_" + r.code); return }
+        oid = r.j.optString("id"); opk = r.j.optString("pk")
+        state = "waiting"; ping(true)
+        val have = waitAccept() ?: return
+        state = "sending"
+        for (i in src.indices) sent[i] = minOf(have.optLong(i, 0), src[i].s)
+        startGot = got()
+        ping(true)
+        for (i in src.indices) {
+            if (cancelled) break
+            if (sent[i] >= src[i].s && have.optLong(i, -1) >= src[i].s) { fileOk[i] = true; continue }
+            cur = i
+            if (!sendFile(i)) break
+        }
+        cur = -1
+        if (cancelled) { sendCancel(); state = "cancelled"; return }
+        if (state == "sending") state = if (fileOk.all { it }) "done" else "failed"
+    }
+
+    /** بيسأل كل ثانية لحد القبول — بيرجع have لكل ملف */
+    private fun waitAccept(): JSONArray? {
+        var fails = 0
+        while (true) {
+            if (cancelled) { sendCancel(); state = "cancelled"; return null }
+            val s = status()
+            if (s == null) { if (++fails >= 12) { stop("failed", "no_reply"); return null } }
+            else {
+                fails = 0
+                when (val st = s.optString("state")) {
+                    "queued" -> { pos = s.optInt("pos", 0); left = 0 }
+                    "asking" -> { pos = 0; left = s.optLong("left", 0) }
+                    "accepted", "done" -> {
+                        okey = s.optString("key"); auto = s.optBoolean("auto")
+                        val t = s.optString("trust"); if (t.isNotEmpty()) newTrust = t
+                        return s.optJSONArray("have") ?: JSONArray()
+                    }
+                    "rejected" -> { stop("rejected"); return null }
+                    "expired" -> { why = s.optString("why"); stop("expired"); return null }
+                    "cancelled" -> { why = "receiver"; stop("cancelled"); return null }
+                    "gone" -> { stop("failed", "gone"); return null }
+                    else -> { stop("failed", st); return null }
+                }
+                ping(true)
+            }
+            sleep(pollMs)
+        }
+    }
+
+    private fun sleep(ms: Long) { var t = 0L; while (t < ms && !cancelled) { try { Thread.sleep(minOf(100L, ms - t)) } catch (e: Exception) {}; t += 100 } }
+
+    private fun status(): JSONObject? {
+        val r = http("GET", "/x2/status?id=$oid&pk=$opk", null, 10_000) ?: return null
+        if (r.code == 404) return JSONObject().put("state", "gone")
+        if (r.code != 200) return null
+        return r.j
+    }
+
+    private fun sendCancel() { if (oid.isNotEmpty()) http("POST", "/x2/cancel?id=$oid&pk=$opk", ByteArray(0), 5000) }
+
+    /** ملف واحد مع إعادة المحاولة من آخر بايت وصل */
+    private fun sendFile(i: Int): Boolean {
+        var tries = 0
+        while (!cancelled) {
+            val before = sent[i]
+            val res = postData(i, sent[i])
+            when (res) {
+                "ok" -> { fileOk[i] = true; ping(true); return true }
+                "cancelled" -> { why = "receiver"; state = "cancelled"; return false }
+                "fatal" -> { state = "failed"; return false }
+            }
+            if (cancelled) return false
+            if (sent[i] > before) tries = 0
+            if (tries >= retryWaits.size) { state = "failed"; if (err.isEmpty()) err = "net"; return false }
+            sleep(retryWaits[tries++])
+            // نسأل المستقبل وصله لحد فين
+            val s = status() ?: continue
+            when (s.optString("state")) {
+                "accepted" -> sent[i] = minOf(s.optJSONArray("have")?.optLong(i, 0) ?: 0L, src[i].s)
+                "done" -> { fileOk[i] = true; return true }
+                "cancelled" -> { why = "receiver"; state = "cancelled"; return false }
+                "gone", "expired", "failed" -> { state = "failed"; err = "gone"; return false }
+            }
+        }
+        return false
+    }
+
+    /** "ok" | "retry" | "cancelled" | "fatal" */
+    private fun postData(i: Int, off: Long): String {
+        val s = src[i]
+        val n = s.s - off
+        var u: HttpURLConnection? = null
+        var inp: InputStream? = null
+        try {
+            inp = s.open()
+            skipFully(inp, off)
+            u = connect(URL("http://${peer.host}:${peer.port}/x2/data?id=$oid&key=$okey&i=$i&off=$off"))
+            conn = u
+            u.connectTimeout = 6000; u.readTimeout = 60_000; u.requestMethod = "POST"; u.doOutput = true; u.useCaches = false
+            u.setRequestProperty("Content-Type", "application/octet-stream")
+            u.setFixedLengthStreamingMode(n)
+            u.outputStream.use { out ->
+                val buf = ByteArray(64 * 1024)
+                var left = n
+                while (left > 0) {
+                    if (cancelled) throw java.io.IOException("cancelled")
+                    val r = inp.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                    if (r < 0) throw java.io.IOException("file_shrank")
+                    out.write(buf, 0, r)
+                    left -= r
+                    sent[i] = off + (n - left)
+                    ping()
+                }
+            }
+            val code = u.responseCode
+            val txt = try { (if (code in 200..299) u.inputStream else u.errorStream)?.use { it.readBytes().toString(Charsets.UTF_8) } ?: "{}" } catch (e: Exception) { "{}" }
+            val j = try { JSONObject(txt) } catch (e: Exception) { JSONObject() }
+            return when {
+                code == 200 -> { sent[i] = s.s; "ok" }
+                code == 409 && j.optString("state") == "cancelled" -> "cancelled"
+                code == 409 && j.has("have") -> { sent[i] = minOf(j.optLong("have"), s.s); "retry" }
+                code == 409 -> "retry"
+                code == 403 && j.optString("error") == "no_storage_perm" -> { err = "no_storage_perm"; fileErr[i] = err; "fatal" }
+                code == 403 || code == 404 -> { err = "gone"; "fatal" }
+                else -> "retry"
+            }
+        } catch (e: java.io.FileNotFoundException) {
+            err = "no_source"; fileErr[i] = err; return "fatal"
+        } catch (e: SecurityException) {
+            err = "no_source"; fileErr[i] = err; return "fatal"
+        } catch (e: Exception) {
+            if (e.message == "file_shrank") { err = "file_changed"; return "fatal" }
+            return "retry"
+        } finally {
+            try { inp?.close() } catch (e: Exception) {}
+            try { u?.disconnect() } catch (e: Exception) {}
+            conn = null
+        }
+    }
+
+    private fun skipFully(inp: InputStream, n: Long) {
+        var left = n
+        var buf: ByteArray? = null
+        while (left > 0) {
+            val k = try { inp.skip(left) } catch (e: Exception) { 0L }
+            if (k > 0) { left -= k; continue }
+            if (buf == null) buf = ByteArray(64 * 1024)
+            val r = inp.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+            if (r < 0) throw java.io.IOException("file_shrank")
+            left -= r
+        }
+    }
+
+    // ---------- الأجهزة القديمة (1.6.x): طلب لكل ملف، والفولدرات بتتبعت ملفات جنب بعض ----------
+    private fun runV1() {
+        v1 = true
+        state = "sending"; ping(true)
+        var anyOk = false; var anyRej = false
+        for (i in src.indices) {
+            if (cancelled) break
+            val s = src[i]
+            cur = i
+            if (s.s <= 0) { fileErr[i] = "empty"; continue }
+            state = "waiting"; ping(true)
+            val offer = JSONObject().put("name", s.n).put("size", s.s).put("from", myName)
+            val r = http("POST", "/file/offer", offer.toString().toByteArray(Charsets.UTF_8), (XP.V1_HOLD_MS + 15_000).toInt())
+            if (cancelled) break
+            if (r == null) { fileErr[i] = "no_reply"; err = "no_reply"; break }
+            if (r.code == 409) { fileErr[i] = "busy"; err = "busy"; continue }
+            if (r.code != 200) { fileErr[i] = "http_" + r.code; continue }
+            if (!r.j.optBoolean("accept")) { fileErr[i] = "rejected"; anyRej = true; continue }
+            state = "sending"; ping(true)
+            val id1 = r.j.optString("id"); val key1 = r.j.optString("key")
+            var u: HttpURLConnection? = null
+            try {
+                u = connect(URL("http://${peer.host}:${peer.port}/file?id=$id1&key=$key1&name=${XP.enc(s.n)}"))
+                conn = u
+                u.connectTimeout = 8000; u.readTimeout = 120_000; u.requestMethod = "POST"; u.doOutput = true
+                u.setRequestProperty("Content-Type", "application/octet-stream")
+                u.setFixedLengthStreamingMode(s.s)
+                s.open().use { src0 ->
+                    u.outputStream.use { out ->
+                        val buf = ByteArray(64 * 1024); var tot = 0L
+                        while (tot < s.s) {
+                            if (cancelled) throw java.io.IOException("cancelled")
+                            val rd = src0.read(buf, 0, minOf(buf.size.toLong(), s.s - tot).toInt()); if (rd < 0) throw java.io.IOException("file_shrank")
+                            out.write(buf, 0, rd); tot += rd; sent[i] = tot; ping()
+                        }
+                    }
+                }
+                if (u.responseCode == 200) { fileOk[i] = true; anyOk = true; sent[i] = s.s } else fileErr[i] = "http_" + u.responseCode
+            } catch (e: Exception) {
+                fileErr[i] = if (cancelled) "cancelled" else "net"
+            } finally { try { u?.disconnect() } catch (e: Exception) {}; conn = null }
+            ping(true)
+        }
+        cur = -1
+        state = when {
+            cancelled -> "cancelled"
+            fileOk.all { it } -> "done"
+            !anyOk && anyRej && fileErr.all { it == null || it == "rejected" } -> "rejected"
+            anyOk -> "partial"
+            else -> "failed"
+        }
+    }
+}
+// ====================== X2-PURE-END ======================
+
+// ====================== نقل الملفات — جزء أندرويد (1.7) ======================
+// المستقبل: XRecv (فوق) + AStore (MediaStore في Download/A2R/<فولدر>) — المرسل: XJob. الإشعارات والسجل والثقة هنا.
+class AStore(private val c: Context) : XStore {
+    private val lock = Any()
+    private fun idx(): JSONObject = try { JSONObject(Cfg.p.getString("x2parts", "{}") ?: "{}") } catch (e: Exception) { JSONObject() }
+    private fun saveIdx(o: JSONObject) { Cfg.p.edit().putString("x2parts", o.toString()).apply() }
+    private fun base(): File = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "A2R")
+    private fun relPath(rel: String) = Environment.DIRECTORY_DOWNLOADS + "/A2R/" + (if (rel.isEmpty()) "" else "$rel/")
+
+    override fun canWrite(): Boolean = Build.VERSION.SDK_INT >= 29 || Perm.has(c, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+
+    override fun partSize(pk: String): Long {
+        val e = synchronized(lock) { idx().optJSONObject(pk) } ?: return -1
+        return try {
+            if (Build.VERSION.SDK_INT >= 29) c.contentResolver.openFileDescriptor(Uri.parse(e.optString("u")), "r")?.use { it.statSize } ?: -1
+            else { val f = File(e.optString("p")); if (f.exists()) f.length() else -1 }
+        } catch (x: Exception) { drop(pk); -1 }
+    }
+
+    private fun nameTaken(rel: String, nm: String, ix: JSONObject): Boolean {
+        for (k in ix.keys()) { val e = ix.optJSONObject(k) ?: continue; if (e.optString("r") == rel && e.optString("n").equals(nm, true)) return true }
         if (Build.VERSION.SDK_INT >= 29) {
             var q: android.database.Cursor? = null
             try {
                 q = c.contentResolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.MediaColumns._ID),
-                    MediaStore.MediaColumns.DISPLAY_NAME + "=? AND " + MediaStore.MediaColumns.RELATIVE_PATH + "=?",
-                    arrayOf(nm, Environment.DIRECTORY_DOWNLOADS + "/A2R/"), null)
+                    MediaStore.MediaColumns.DISPLAY_NAME + "=? AND " + MediaStore.MediaColumns.RELATIVE_PATH + "=?", arrayOf(nm, relPath(rel)), null)
                 return (q?.count ?: 0) > 0
-            } catch (e: Exception) { return false
-            } finally { try { q?.close() } catch (e: Exception) {} }
+            } catch (e: Exception) { return false } finally { try { q?.close() } catch (e: Exception) {} }
         }
-        return File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "A2R/$nm").exists()
+        return File(if (rel.isEmpty()) base() else File(base(), rel), nm).exists()
     }
 
-    private fun uniqueName(c: Context, name: String): String {
-        if (!nameTaken(c, name)) return name
+    private fun uniqueName(rel: String, name: String, ix: JSONObject): String {
+        if (!nameTaken(rel, name, ix)) return name
         val dot = name.lastIndexOf('.')
-        val base = if (dot > 0) name.substring(0, dot) else name
+        val b = if (dot > 0) name.substring(0, dot) else name
         val ext = if (dot > 0) name.substring(dot) else ""
-        for (k in 1..99) { val nm = "$base ($k)$ext"; if (!nameTaken(c, nm)) return nm }
+        for (k in 1..99) { val nm = "$b ($k)$ext"; if (!nameTaken(rel, nm, ix)) return nm }
         return "${System.currentTimeMillis()}_$name"
     }
 
-    /** يحفظ البودي في Download/A2R (MediaStore — أندرويد 10+ من غير أي صلاحية) ويرجع (الاسم النهائي، uri للفتح). */
-    fun save(c: Context, i: InputStream, n: Long, wantName: String): Pair<String, String> {
-        val name = uniqueName(c, sanitize(wantName))
-        val values = ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, name); put(MediaStore.MediaColumns.MIME_TYPE, mimeOf(name)) }
-        val uri: Uri
+    private fun entry(pk: String, f: XFile): JSONObject = synchronized(lock) {
+        val ix = idx()
+        ix.optJSONObject(pk)?.let { return it }
+        val name = uniqueName(f.r, f.n, ix)
+        val e = JSONObject().put("n", name).put("r", f.r).put("at", System.currentTimeMillis())
         if (Build.VERSION.SDK_INT >= 29) {
-            values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/A2R")
-            values.put(MediaStore.MediaColumns.IS_PENDING, 1)
-            uri = c.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw Exception("no_insert")
-        } else {
-            val dirF = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "A2R")
-            dirF.mkdirs()
-            val f = File(dirF, name)
-            @Suppress("DEPRECATION") values.put(MediaStore.MediaColumns.DATA, f.absolutePath)
-            uri = c.contentResolver.insert(MediaStore.Files.getContentUri("external"), values) ?: throw Exception("no_insert")
-        }
-        var got = 0L
-        try {
-            val out = c.contentResolver.openOutputStream(uri, "w") ?: throw Exception("no_stream")
-            out.use {
-                val buf = ByteArray(64 * 1024)
-                while (got < n) {
-                    val r = i.read(buf, 0, minOf(buf.size.toLong(), n - got).toInt())
-                    if (r < 0) break
-                    it.write(buf, 0, r); got += r
-                }
+            val v = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name); put(MediaStore.MediaColumns.MIME_TYPE, Xfer.mimeOf(name))
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relPath(f.r)); put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
-        } catch (e: Exception) {
-            try { c.contentResolver.delete(uri, null, null) } catch (x: Exception) {}
-            throw e
+            val u = c.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: throw java.io.IOException("no_insert")
+            e.put("u", u.toString())
+        } else {
+            val d = if (f.r.isEmpty()) base() else File(base(), f.r)
+            d.mkdirs()
+            val file = File(d, name)
+            if (!file.canonicalPath.startsWith(base().canonicalPath)) throw java.io.IOException("bad_path")
+            file.createNewFile()
+            e.put("p", file.absolutePath)
         }
-        if (got != n) {
-            try { c.contentResolver.delete(uri, null, null) } catch (x: Exception) {}
-            throw Exception("short:$got/$n")
-        }
-        if (Build.VERSION.SDK_INT >= 29) {
-            val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-            try { c.contentResolver.update(uri, done, null, null) } catch (e: Exception) {}
-        }
-        return Pair(name, uri.toString())
+        ix.put(pk, e); saveIdx(ix)
+        e
     }
 
-    // ---------- السجل ----------
-    fun log(c: Context, dir: String, name: String, size: Long, other: String, uri: String = "") {
-        val a = try { JSONArray(Cfg.p.getString("xfer_log", "[]") ?: "[]") } catch (e: Exception) { JSONArray() }
-        a.put(JSONObject().put("t", System.currentTimeMillis()).put("d", dir).put("n", name).put("s", size).put("o", other.take(40)).put("u", uri))
-        while (a.length() > 60) a.remove(0)
-        Cfg.p.edit().putString("xfer_log", a.toString()).apply()
+    override fun open(pk: String, f: XFile, off: Long): OutputStream {
+        val e = entry(pk, f)
+        if (Build.VERSION.SDK_INT >= 29) {
+            val pfd = c.contentResolver.openFileDescriptor(Uri.parse(e.optString("u")), "rw") ?: throw java.io.IOException("no_fd")
+            val fos = FileOutputStream(pfd.fileDescriptor)
+            val ch = fos.channel
+            try { if (ch.size() > off) ch.truncate(off); ch.position(off) } catch (x: Exception) { try { fos.close(); pfd.close() } catch (y: Exception) {}; throw x }
+            return object : OutputStream() {
+                override fun write(b: Int) { fos.write(b) }
+                override fun write(b: ByteArray, o: Int, l: Int) { fos.write(b, o, l) }
+                override fun close() { try { fos.close() } finally { try { pfd.close() } catch (x: Exception) {} } }
+            }
+        }
+        val raf = RandomAccessFile(File(e.optString("p")), "rw")
+        try { raf.setLength(off); raf.seek(off) } catch (x: Exception) { raf.close(); throw x }
+        return object : OutputStream() {
+            override fun write(b: Int) { raf.write(b) }
+            override fun write(b: ByteArray, o: Int, l: Int) { raf.write(b, o, l) }
+            override fun close() { raf.close() }
+        }
     }
-    fun history(c: Context): JSONArray {
-        Cfg.init(c)
+
+    override fun finish(pk: String, f: XFile): Pair<String, String> {
+        val e = entry(pk, f)
+        var name = e.optString("n")
+        val uri: String
+        if (Build.VERSION.SDK_INT >= 29) {
+            val u = Uri.parse(e.optString("u"))
+            try { c.contentResolver.update(u, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) } catch (x: Exception) {}
+            try { c.contentResolver.query(u, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use { q -> if (q.moveToFirst()) name = q.getString(0) ?: name } } catch (x: Exception) {}
+            uri = u.toString()
+        } else {
+            val file = File(e.optString("p"))
+            var u: Uri? = null
+            try {
+                val v = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name); put(MediaStore.MediaColumns.MIME_TYPE, Xfer.mimeOf(name))
+                    @Suppress("DEPRECATION") put(MediaStore.MediaColumns.DATA, file.absolutePath)
+                    put(MediaStore.MediaColumns.SIZE, file.length())
+                }
+                u = c.contentResolver.insert(MediaStore.Files.getContentUri("external"), v)
+            } catch (x: Exception) {}
+            if (u == null) try { android.media.MediaScannerConnection.scanFile(c, arrayOf(file.absolutePath), null, null) } catch (x: Exception) {}
+            uri = u?.toString() ?: Uri.fromFile(file).toString()
+        }
+        synchronized(lock) { val ix = idx(); ix.remove(pk); saveIdx(ix) }
+        return Pair(name, uri)
+    }
+
+    override fun drop(pk: String) {
+        val e = synchronized(lock) { val ix = idx(); val x = ix.optJSONObject(pk); ix.remove(pk); saveIdx(ix); x } ?: return
+        try {
+            if (e.has("u")) c.contentResolver.delete(Uri.parse(e.optString("u")), null, null)
+            if (e.has("p")) File(e.optString("p")).delete()
+        } catch (x: Exception) {}
+    }
+
+    /** الأجزاء الناقصة اللي محدش كمّلها بقالها يومين بتتمسح */
+    fun purge(maxAge: Long = 2 * DAY_MS) {
+        val now = System.currentTimeMillis()
+        val old = synchronized(lock) { val ix = idx(); ix.keys().asSequence().toList().filter { now - (ix.optJSONObject(it)?.optLong("at") ?: 0L) > maxAge } }
+        for (k in old) drop(k)
+    }
+}
+
+class USrc(private val c: Context, val uri: Uri, override val n: String, override val r: String, override val s: Long, override val fp: String) : XSrc {
+    override fun open(): InputStream = c.contentResolver.openInputStream(uri) ?: throw java.io.FileNotFoundException("no_stream")
+}
+class FSrc(val f: File, override val n: String, override val r: String, override val fp: String) : XSrc {
+    override val s: Long = f.length()
+    override fun open(): InputStream = java.io.FileInputStream(f)
+}
+
+object Xfer {
+    const val CH = "xfer"          // طلبات الملفات + وصل (عالية)
+    const val CHP = "xferp"        // التقدم (هادية)
+    const val MAX_FILE = XP.MAX_FILE
+    const val NID_PROG = 0x4711
+    const val NID_ASK = 0x4712
+    const val LOG_MAX = 300
+    @Volatile var lastStatus = ""
+    @Volatile private var app: Context? = null
+    val jobs = java.util.concurrent.CopyOnWriteArrayList<XJob>()
+    private val jobMeta = java.util.concurrent.ConcurrentHashMap<String, JSONObject>()
+    @Volatile var nearby: List<XPeer> = emptyList()
+    @Volatile var nearbyAt = 0L
+
+    fun init(c: Context) { if (app == null) { Cfg.init(c); app = c.applicationContext } }
+    private fun ctx(): Context = app ?: throw IllegalStateException("Xfer.init")
+
+    val store: AStore by lazy { AStore(ctx()) }
+    val host = object : XHost {
+        override fun now() = System.currentTimeMillis()
+        override fun changed() { Ui.changed() }
+        override fun ask(o: XIn) { notifyAsk(ctx(), o); Ui.changed() }
+        override fun progress(o: XIn) { progressNotif(ctx()) }
+        override fun finished(o: XIn) { inDone(ctx(), o) }
+        override fun trusted(): JSONObject = Xfer.trusted()
+        override fun saveTrusted(o: JSONObject) { Cfg.p.edit().putString("trusted", o.toString()).apply(); Ui.changed() }
+    }
+    val recv: XRecv by lazy { XRecv(store, host) }
+
+    fun sanitize(n0: String): String = XP.cleanName(n0)
+
+    fun mimeOf(name: String): String = when (name.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
+        "jpg", "jpeg" -> "image/jpeg"; "png" -> "image/png"; "gif" -> "image/gif"; "webp" -> "image/webp"; "heic" -> "image/heic"
+        "mp4" -> "video/mp4"; "mkv" -> "video/x-matroska"; "webm" -> "video/webm"; "3gp" -> "video/3gpp"; "mov" -> "video/quicktime"
+        "mp3" -> "audio/mpeg"; "m4a" -> "audio/mp4"; "aac" -> "audio/aac"; "ogg" -> "audio/ogg"; "wav" -> "audio/wav"; "opus" -> "audio/ogg"
+        "pdf" -> "application/pdf"; "txt" -> "text/plain"; "apk" -> "application/vnd.android.package-archive"; "zip" -> "application/zip"
+        "doc" -> "application/msword"; "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        "xls" -> "application/vnd.ms-excel"; "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        "ppt" -> "application/vnd.ms-powerpoint"; "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        else -> "application/octet-stream"
+    }
+
+    /** نوع الملف للأيقونات والفلاتر */
+    fun kindOf(name: String): String {
+        val m = mimeOf(name)
+        return when {
+            m.startsWith("image/") -> "img"; m.startsWith("video/") -> "vid"; m.startsWith("audio/") -> "aud"
+            m.endsWith("android.package-archive") -> "app"
+            else -> "doc"
+        }
+    }
+
+    // ---------- الثقة («اقبل دايمًا من الجهاز ده») ----------
+    fun trusted(): JSONObject = try { JSONObject(Cfg.p.getString("trusted", "{}") ?: "{}") } catch (e: Exception) { JSONObject() }
+    fun revoke(fid: String) { val t = trusted(); t.remove(fid); Cfg.p.edit().putString("trusted", t.toString()).apply() }
+    private fun trustOut(): JSONObject = try { JSONObject(Cfg.p.getString("trust_out", "{}") ?: "{}") } catch (e: Exception) { JSONObject() }
+    fun trustTokFor(peerId: String): String? = trustOut().optString(peerId).ifEmpty { null }
+    private fun putTrustOut(peerId: String, tok: String) { val o = trustOut(); o.put(peerId, tok); Cfg.p.edit().putString("trust_out", o.toString()).apply() }
+
+    // ---------- السجل ----------
+    fun log(dir: String, name: String, size: Long, other: String, uri: String = "", g: String = "", st: String = "ok", r: String = "", cnt: Int = 1) {
+        synchronized(this) {
+            val a = history()
+            a.put(JSONObject().put("t", System.currentTimeMillis()).put("d", dir).put("n", name).put("s", size).put("o", other.take(40)).put("u", uri)
+                .put("g", g).put("st", st).put("r", r).put("c", cnt))
+            while (a.length() > LOG_MAX) a.remove(0)
+            Cfg.p.edit().putString("xfer_log", a.toString()).apply()
+        }
+    }
+    fun history(c: Context? = null): JSONArray {
+        c?.let { Cfg.init(it) }
         return try { JSONArray(Cfg.p.getString("xfer_log", "[]") ?: "[]") } catch (e: Exception) { JSONArray() }
+    }
+    fun removeLog(pred: (JSONObject) -> Boolean) {
+        synchronized(this) {
+            val a = history(); val b = JSONArray()
+            for (i in 0 until a.length()) { val o = a.optJSONObject(i) ?: continue; if (!pred(o)) b.put(o) }
+            Cfg.p.edit().putString("xfer_log", b.toString()).apply()
+        }
+    }
+    fun retryData(g: String): JSONObject? = try { JSONObject(Cfg.p.getString("xfer_retry", "{}") ?: "{}").optJSONObject(g) } catch (e: Exception) { null }
+    private fun putRetry(g: String, o: JSONObject) {
+        val all = try { JSONObject(Cfg.p.getString("xfer_retry", "{}") ?: "{}") } catch (e: Exception) { JSONObject() }
+        all.put(g, o.put("at", System.currentTimeMillis()))
+        val keys = all.keys().asSequence().toList().sortedBy { all.optJSONObject(it)?.optLong("at") ?: 0L }
+        for (k in keys.take(maxOf(0, keys.size - 20))) all.remove(k)
+        Cfg.p.edit().putString("xfer_retry", all.toString()).apply()
+    }
+
+    // ---------- الإرسال ----------
+    /** meta: {files:[{u|f, n, r, s, fp}]} علشان «جرّب تاني» */
+    fun startJob(c: Context, peer: XPeer, srcs: List<XSrc>, meta: JSONObject): XJob {
+        init(c)
+        val j = XJob(peer, srcs, Cfg.id, Cfg.name, trustTokFor(peer.id))
+        jobMeta[j.id] = meta.put("peer", peer.json())
+        j.onChange = { progressNotif(ctx()); Ui.changed() }
+        jobs.add(j)
+        while (jobs.size > 8) { val old = jobs.firstOrNull { !it.active() } ?: break; jobs.remove(old); jobMeta.remove(old.id) }
+        Thread({
+            locks(true)
+            try { j.run() } finally { locks(false) }
+            j.newTrust?.let { putTrustOut(peer.id, it) }
+            outDone(ctx(), j)
+            kick()
+        }, "a2r-send").start()
+        kick()
+        return j
+    }
+    fun job(id: String): XJob? = jobs.firstOrNull { it.id == id }
+
+    private fun outDone(c: Context, j: XJob) {
+        val g = j.id
+        var okN = 0
+        for (i in j.src.indices) if (j.fileOk[i]) { okN++; log("out", j.src[i].n, j.src[i].s, j.peer.name, "", g, "ok", j.src[i].r) }
+        val left = j.src.size - okN
+        if (j.state != "done" && left > 0) {
+            val st = if (j.state == "cancelled") "cancel" else if (j.state == "rejected" || j.state == "expired") "rej" else "fail"
+            val first = j.src.indices.first { !j.fileOk[it] }
+            log("out", j.src[first].n, j.src.indices.filter { !j.fileOk[it] }.fold(0L) { a, i -> a + j.src[i].s }, j.peer.name, "", g, st, j.src[first].r, left)
+            jobMeta[j.id]?.let { m ->
+                val fs = m.optJSONArray("files") ?: JSONArray(); val keep = JSONArray()
+                for (i in 0 until fs.length()) if (i < j.fileOk.size && !j.fileOk[i]) keep.put(fs.optJSONObject(i))
+                putRetry(g, JSONObject().put("peer", m.optJSONObject("peer")).put("files", keep))
+            }
+        }
+        lastStatus = when (j.state) {
+            "done" -> "اتبعت ✓ ${j.src.size} ${if (j.src.size == 1) "ملف" else "ملفات"} لـ «${j.peer.name}»"
+            "rejected" -> "«${j.peer.name}» رفض"
+            "expired" -> "«${j.peer.name}» مردّش"
+            "cancelled" -> if (j.why == "receiver") "«${j.peer.name}» لغى النقل" else "اتلغى"
+            "partial" -> "اتبعت $okN من ${j.src.size}"
+            else -> "النقل اتقطع — جرّب تاني من السجل"
+        }
+        progressNotif(c)
+        Ui.changed()
+    }
+
+    private fun inDone(c: Context, o: XIn) {
+        var okN = 0
+        for (f in o.files) if (f.done) { okN++; log("in", f.savedName, f.s, o.from, f.uri, o.id, "ok", f.r) }
+        if (o.state != "done" && o.startAt > 0 && okN < o.files.size) {
+            val st = if (o.state == "cancelled") "cancel" else "fail"
+            val rest = o.files.filter { !it.done }
+            log("in", rest[0].n, rest.fold(0L) { a, f -> a + f.s }, o.from, "", o.id, st, rest[0].r, rest.size)
+        }
+        try { nm(c).cancel(NID_ASK) } catch (e: Exception) {}
+        if (okN > 0) notifyDone(c, o, okN)
+        progressNotif(c)
+        Ui.changed()
+    }
+
+    // ---------- الثريد اللي بيمشّي الطابور والإشعارات + قفل الواي فاي وقت النقل ----------
+    @Volatile private var ticking = false
+    fun kick() {
+        if (ticking) return
+        synchronized(this) { if (ticking) return; ticking = true }
+        Thread({
+            var idle = 0
+            locks(true)
+            try {
+                while (idle < 5) {
+                    try { Thread.sleep(1000) } catch (e: Exception) {}
+                    try { recv.tick() } catch (e: Exception) {}
+                    val busy = recv.snapshot().any { !it.ended() } || jobs.any { it.active() }
+                    if (busy) { idle = 0; progressNotif(ctx()); Ui.tick() } else idle++
+                }
+            } finally { locks(false); ticking = false; try { progressNotif(ctx()) } catch (e: Exception) {} }
+        }, "a2r-x2tick").apply { isDaemon = true }.start()
+    }
+
+    private var wl: PowerManager.WakeLock? = null
+    private var wfl: WifiManager.WifiLock? = null
+    private var lockN = 0
+    @Synchronized private fun locks(on: Boolean) {
+        val c = app ?: return
+        lockN += if (on) 1 else -1
+        try {
+            if (lockN > 0 && wl == null) {
+                wl = (c.getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "a2r:xfer").apply { setReferenceCounted(false); acquire(6 * 3600_000L) }
+                @Suppress("DEPRECATION")
+                wfl = (c.getSystemService(Context.WIFI_SERVICE) as WifiManager).createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "a2r:xfer").apply { setReferenceCounted(false); acquire() }
+            } else if (lockN <= 0) {
+                lockN = 0
+                try { wl?.release() } catch (e: Exception) {}; wl = null
+                try { wfl?.release() } catch (e: Exception) {}; wfl = null
+            }
+        } catch (e: Exception) {}
     }
 
     // ---------- الإشعارات ----------
     private fun nm(c: Context) = c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    private fun flags() = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
+    private fun ic(c: Context) = c.resources.getIdentifier("ic_stat", "drawable", c.packageName)
 
     fun ensureChannel(c: Context) {
         if (Build.VERSION.SDK_INT < 26) return
         try {
-            if (nm(c).getNotificationChannel(CH) == null)
-                nm(c).createNotificationChannel(NotificationChannel(CH, "نقل الملفات", NotificationManager.IMPORTANCE_HIGH))
+            val m = nm(c)
+            if (m.getNotificationChannel(CH) == null) m.createNotificationChannel(NotificationChannel(CH, "نقل الملفات", NotificationManager.IMPORTANCE_HIGH))
+            if (m.getNotificationChannel(CHP) == null) m.createNotificationChannel(NotificationChannel(CHP, "تقدّم نقل الملفات", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) })
         } catch (e: Exception) {}
     }
 
-    private fun offerPi(c: Context, o: Offer, yes: Boolean): PendingIntent {
-        val i = Intent(c, MainActivity::class.java).apply {
-            action = if (yes) "xfer_accept" else "xfer_reject"
-            putExtra("offer", o.id)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        }
-        return PendingIntent.getActivity(c, (o.id + yes).hashCode(), i, PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0))
+    private fun actPi(c: Context, action: String, id: String, req: Int): PendingIntent {
+        val i = Intent(c, MainActivity::class.java).apply { this.action = action; putExtra("offer", id); addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP) }
+        return PendingIntent.getActivity(c, req, i, flags())
     }
+    private fun svcPi(c: Context, action: String, id: String, req: Int): PendingIntent {
+        val i = Intent(c, LinkService::class.java).apply { this.action = action; putExtra("offer", id) }
+        return PendingIntent.getService(c, req, i, flags())
+    }
+    @Suppress("DEPRECATION")
+    private fun nb(c: Context, ch: String, high: Boolean): Notification.Builder =
+        if (Build.VERSION.SDK_INT >= 26) Notification.Builder(c, ch) else Notification.Builder(c).setPriority(if (high) Notification.PRIORITY_HIGH else Notification.PRIORITY_LOW)
 
-    fun notifyOffer(c: Context, o: Offer) {
+    fun offerLine(o: XIn): String = "${o.files.size} ${if (o.files.size == 1) "ملف" else "ملفات"} • ${XP.fmtBytes(o.total)}"
+
+    fun notifyAsk(c: Context, o: XIn) {
         ensureChannel(c)
         if (!Perm.notif(c)) return
-        val ic = c.resources.getIdentifier("ic_stat", "drawable", c.packageName)
-        @Suppress("DEPRECATION")
-        val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(c, CH) else Notification.Builder(c).setPriority(Notification.PRIORITY_HIGH)
-        @Suppress("DEPRECATION")
-        val n = b.setSmallIcon(ic)
-            .setContentTitle("وصلك طلب ملف من ${o.from}")
-            .setContentText("${o.fName} (${Pure.fmtBytes(o.size)}) — قبول أو رفض؟")
-            .setContentIntent(offerPi(c, o, true))
-            .setAutoCancel(true)
-            .addAction(Notification.Action.Builder(ic, "قبول", offerPi(c, o, true)).build())
-            .addAction(Notification.Action.Builder(ic, "رفض", offerPi(c, o, false)).build())
-            .build()
-        try { nm(c).notify(o.id.hashCode(), n) } catch (e: Exception) {}
+        val open = actPi(c, "x2_ask", o.id, ("ask" + o.id).hashCode())
+        val b = nb(c, CH, true).setSmallIcon(ic(c))
+            .setContentTitle("«${o.from}» عايز يبعتلك")
+            .setContentText(offerLine(o) + (if (o.files.size == 1) " — " + o.files[0].n else "") + " — قبول أو رفض؟")
+            .setContentIntent(open).setAutoCancel(true)
+            .setFullScreenIntent(open, true)
+            .addAction(Notification.Action.Builder(ic(c), "قبول", svcPi(c, "x2_accept", o.id, ("acc" + o.id).hashCode())).build())
+            .addAction(Notification.Action.Builder(ic(c), "رفض", svcPi(c, "x2_reject", o.id, ("rej" + o.id).hashCode())).build())
+        if (Build.VERSION.SDK_INT >= 21) b.setCategory(Notification.CATEGORY_CALL)
+        if (Build.VERSION.SDK_INT >= 24) b.setUsesChronometer(true).setChronometerCountDown(true).setWhen(o.deadline())
+        if (Build.VERSION.SDK_INT >= 26) b.setTimeoutAfter(maxOf(1000L, o.deadline() - System.currentTimeMillis()))
+        try { nm(c).notify(NID_ASK, b.build()) } catch (e: Exception) {}
     }
 
-    fun notifyDone(c: Context, from: String, name: String, size: Long, uri: String) {
+    fun notifyDone(c: Context, o: XIn, n: Int) {
         ensureChannel(c)
         if (!Perm.notif(c)) return
-        val openI = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(Uri.parse(uri), mimeOf(name))
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        val chooser = Intent.createChooser(openI, "افتح «$name» بـ…").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        val pi = PendingIntent.getActivity(c, ("open" + uri).hashCode(), chooser, PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0))
-        val ic = c.resources.getIdentifier("ic_stat", "drawable", c.packageName)
-        @Suppress("DEPRECATION")
-        val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(c, CH) else Notification.Builder(c).setPriority(Notification.PRIORITY_HIGH)
-        val n = b.setSmallIcon(ic)
-            .setContentTitle("وصلك ملف من $from")
-            .setContentText("$name (${Pure.fmtBytes(size)}) — اتحفظ في Download/A2R")
+        val f = o.files.firstOrNull { it.done } ?: return
+        val pi = if (n == 1) {
+            val openI = Intent(Intent.ACTION_VIEW).apply { setDataAndType(Uri.parse(f.uri), mimeOf(f.savedName)); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK) }
+            PendingIntent.getActivity(c, ("open" + f.uri).hashCode(), Intent.createChooser(openI, "افتح «${f.savedName}» بـ…").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), flags())
+        } else actPi(c, "x2_history", o.id, ("hist" + o.id).hashCode())
+        val n0 = nb(c, CH, true).setSmallIcon(ic(c))
+            .setContentTitle("وصلك من ${o.from}")
+            .setContentText((if (n == 1) f.savedName else "$n ملفات") + " (" + XP.fmtBytes(o.files.filter { it.done }.fold(0L) { a, x -> a + x.s }) + ") — اتحفظ في Download/A2R")
             .setContentIntent(pi).setAutoCancel(true).build()
-        try { nm(c).notify(("done" + uri).hashCode(), n) } catch (e: Exception) {}
+        try { nm(c).notify(("done" + o.id).hashCode(), n0) } catch (e: Exception) {}
     }
 
-    // ---------- الإرسال ----------
-    /** بيسأل الشبكة «مين فيه A2R؟» ويجمع الردود (حوالي ثانيتين ونص). بيشتغل على ثريد. */
-    fun scan(): List<Peer> {
-        val out = LinkedHashMap<String, Peer>()
+    private var lastProg = 0L
+    /** إشعار واحد للتقدم (إرسال أو استقبال) — بيتحدّث كل ثانية تقريبًا */
+    fun progressNotif(c: Context) {
+        val now = System.currentTimeMillis()
+        val j = jobs.lastOrNull { it.active() }
+        val o = recv.snapshot().lastOrNull { it.state == "accepted" && it.startAt > 0 }
+        if (j == null && o == null) { try { nm(c).cancel(NID_PROG) } catch (e: Exception) {}; return }
+        if (now - lastProg < 900) return
+        lastProg = now
+        ensureChannel(c)
+        if (!Perm.notif(c)) return
+        val title: String; val got: Long; val total: Long; val sp: Double; val eta: Long; val cnt: String; val cancel: PendingIntent
+        if (j != null) {
+            title = if (j.state == "waiting") "مستني «${j.peer.name}» يقبل…" else "بيبعت لـ «${j.peer.name}»"
+            got = j.got(); total = j.total; sp = j.speed; eta = j.etaSec(); cnt = "${j.doneCount()} من ${j.src.size}"
+            cancel = svcPi(c, "x2_cancel_out", j.id, ("co" + j.id).hashCode())
+        } else {
+            o!!
+            title = "بيستقبل من «${o.from}»"
+            got = o.got(); total = o.total; sp = o.speed; eta = o.etaSec(); cnt = "${o.doneCount()} من ${o.files.size}"
+            cancel = svcPi(c, "x2_cancel_in", o.id, ("ci" + o.id).hashCode())
+        }
+        val pct = if (total > 0) (got * 100 / total).toInt() else 0
+        val n = nb(c, CHP, false).setSmallIcon(ic(c)).setContentTitle(title)
+            .setContentText("$pct% • $cnt • ${XP.fmtSpeed(sp)} • فاضل ${XP.fmtEta(eta)}")
+            .setProgress(100, pct, j?.state == "waiting" || j?.state == "offering")
+            .setOngoing(true).setOnlyAlertOnce(true)
+            .setContentIntent(actPi(c, "x2_view", j?.id ?: o!!.id, 4711))
+            .addAction(Notification.Action.Builder(ic(c), "إلغاء", cancel).build())
+            .build()
+        try { nm(c).notify(NID_PROG, n) } catch (e: Exception) {}
+    }
+
+    // ---------- البحث عن الأجهزة ----------
+    /** بيسأل الشبكة «مين فيه A2R؟» (Link والكمبيوتر) ويجمع الردود. بيشتغل على ثريد. */
+    fun scan(ms: Long = 1500): List<XPeer> {
+        val out = LinkedHashMap<String, XPeer>()
         var s: DatagramSocket? = null
         try {
             s = DatagramSocket()
             s.broadcast = true
-            s.soTimeout = 400
+            s.soTimeout = 300
             val q = "A2R-LINK?".toByteArray()
             try { s.send(DatagramPacket(q, q.size, InetAddress.getByName("255.255.255.255"), UDP_PORT)) } catch (e: Exception) {}
             try {
                 for (ni in NetworkInterface.getNetworkInterfaces()) {
                     if (!ni.isUp || ni.isLoopback) continue
-                    for (ia in ni.interfaceAddresses) {
-                        val b = ia.broadcast ?: continue
-                        try { s.send(DatagramPacket(q, q.size, b, UDP_PORT)) } catch (e: Exception) {}
-                    }
+                    for (ia in ni.interfaceAddresses) { val b = ia.broadcast ?: continue; try { s.send(DatagramPacket(q, q.size, b, UDP_PORT)) } catch (e: Exception) {} }
                 }
             } catch (e: Exception) {}
-            val end = System.currentTimeMillis() + 2500
+            val end = System.currentTimeMillis() + ms
             val buf = ByteArray(1024)
             while (System.currentTimeMillis() < end) {
                 val p = DatagramPacket(buf, buf.size)
                 try { s.receive(p) } catch (e: Exception) { continue }
+                if (!Pure.isLan(p.address)) continue
                 try {
-                    val j = JSONObject(String(p.data, 0, p.length))
-                    val a = j.optString("a2r")
-                    if (a != "link" && a != "home") continue
-                    val id = j.optString("id")
-                    if (id.isEmpty() || id == Cfg.id) continue
                     val host = p.address.hostAddress ?: continue
-                    out[id] = Peer(id, j.optString("name", "جهاز").ifEmpty { "جهاز" }, host, j.optInt("port", HTTP_PORT))
+                    val peer = XPeer.fromHello(JSONObject(String(p.data, 0, p.length)), host, Cfg.id) ?: continue
+                    out[peer.id] = peer
                 } catch (e: Exception) {}
             }
         } catch (e: Exception) {
@@ -1135,114 +2129,128 @@ object Xfer {
         return out.values.toList()
     }
 
-    fun peerToken(id: String): String? {
-        val t = Cfg.peers().optJSONObject(id)?.optString("token") ?: return null
-        return if (t.isEmpty()) null else t
-    }
-
-    /** ربط بجهاز تاني بالكود (الاتجاهين بيشتغلوا بعدها: بنبعتله توكن الرجوع بتاعنا). بيرجع رسالة للمستخدم. */
-    fun pairWith(peer: Peer, code: String): String {
-        val rtok = Cfg.hex(24) // التوكن اللي هو هيبعت بيه لنا
-        val req = JSONObject().put("code", code.trim()).put("device", Cfg.name).put("rtok", rtok).put("rid", Cfg.id).put("rport", HTTP_PORT)
-        val r = postJson(peer.host, peer.port, "/pair", req, 10_000) ?: return "مقدرتش أوصل للجهاز — اتأكد إنه على نفس الواي فاي"
-        if (r.first != 200) {
-            val e = r.second.optString("error")
-            return when {
-                e.startsWith("locked:") -> "محاولات غلط كتير عند «${peer.name}» — استنى دقيقة وجرّب تاني"
-                e == "bad_code" -> "الكود غلط — بص على الكود اللي في شاشة «${peer.name}»"
-                else -> "اترفض: $e"
-            }
+    /** «اكتب رقمه على الشبكة»: بيجرب Link (47810) وبعدين الكمبيوتر (47800) */
+    fun hello(ip0: String): XPeer? {
+        val ip = ip0.trim()
+        val a = try { InetAddress.getByName(ip) } catch (e: Exception) { return null }
+        if (!Pure.isLan(a) || !ip.matches(Regex("[0-9.]{7,15}"))) return null
+        for (port in intArrayOf(HTTP_PORT, 47800)) {
+            var u: HttpURLConnection? = null
+            try {
+                u = URL("http://$ip:$port/hello").openConnection() as HttpURLConnection
+                u.connectTimeout = 2500; u.readTimeout = 3000
+                if (u.responseCode != 200) continue
+                val j = JSONObject(u.inputStream.use { it.readBytes().toString(Charsets.UTF_8) })
+                XPeer.fromHello(j, ip, Cfg.id)?.let { return it }
+            } catch (e: Exception) {
+            } finally { try { u?.disconnect() } catch (e: Exception) {} }
         }
-        val name = r.second.optString("name", peer.name).ifEmpty { peer.name }
-        val id = r.second.optString("id", peer.id).ifEmpty { peer.id }
-        val tok = r.second.optString("token")
-        if (tok.isEmpty()) return "الجهاز التاني مرجعش توكن"
-        Cfg.putPToken(rtok, name) // أنا أقبل منه بـ rtok (ملفات بس)
-        Cfg.putPeer(id, peer.host, peer.port, name, tok) // وأنا أبعتله بالتوكن اللي رجعه
-        return "تمام ✓ اتربط مع «$name»"
-    }
-
-    private fun postJson(host: String, port: Int, path: String, j: JSONObject, readTimeout: Int, token: String? = null): Pair<Int, JSONObject>? {
-        var u: HttpURLConnection? = null
-        try {
-            u = URL("http://$host:$port$path").openConnection() as HttpURLConnection
-            u.connectTimeout = 8000
-            u.readTimeout = readTimeout
-            u.requestMethod = "POST"
-            u.doOutput = true
-            u.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            if (token != null) u.setRequestProperty("x-a2r-token", token)
-            val b = j.toString().toByteArray(Charsets.UTF_8)
-            u.setFixedLengthStreamingMode(b.size)
-            u.outputStream.use { it.write(b) }
-            val code = u.responseCode
-            val inp = try { if (code in 200..299) u.inputStream else u.errorStream } catch (e: Exception) { null }
-            val txt = inp?.readBytes()?.toString(Charsets.UTF_8) ?: "{}"
-            return Pair(code, try { JSONObject(txt) } catch (e: Exception) { JSONObject() })
-        } catch (e: Exception) {
-            return null
-        } finally { try { u?.disconnect() } catch (e: Exception) {} }
-    }
-
-    /** إرسال ملف: عرض → لو اتقبل، البايتات. بيرجع رسالة للمستخدم. بيشتغل على ثريد. */
-    fun send(c: Context, peer: Peer, uri: Uri, onStatus: (String) -> Unit): String {
-        val cr = c.contentResolver
-        var name = "file"
-        var size = -1L
-        try {
-            cr.query(uri, null, null, null, null)?.use { q ->
-                if (q.moveToFirst()) {
-                    val ni = q.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME); if (ni >= 0) name = q.getString(ni) ?: name
-                    val si = q.getColumnIndex(android.provider.OpenableColumns.SIZE); if (si >= 0 && !q.isNull(si)) size = q.getLong(si)
-                }
-            }
-        } catch (e: Exception) {}
-        name = sanitize(name)
-        if (size < 0) return "مقدرتش أعرف حجم الملف"
-        val token = peerToken(peer.id)
-        onStatus("بعتت العرض لـ «${peer.name}» — مستني قبول…")
-        val offer = JSONObject().put("name", name).put("size", size).put("from", Cfg.name)
-        val r = postJson(peer.host, peer.port, "/file/offer", offer, (OFFER_WAIT_MS + 15_000).toInt(), token)
-            ?: return "الجهاز مش بيرد — اتأكد إنه على نفس الواي فاي وإن A2R شغال عليه"
-        if (r.first == 409) return "«${peer.name}» عنده طلب ملف واقف — جرّب بعد ما يخلص"
-        if (r.first != 200) return "العرض اترفض (HTTP ${r.first})"
-        if (!r.second.optBoolean("accept")) return "«${peer.name}» رفض الملف"
-        val oid = r.second.optString("id"); val key = r.second.optString("key")
-        onStatus("اتقبل ✓ — بيبعت «$name» (${Pure.fmtBytes(size)})…")
-        var u: HttpURLConnection? = null
-        try {
-            u = URL("http://${peer.host}:${peer.port}/file?id=$oid&key=$key&name=${Uri.encode(name)}").openConnection() as HttpURLConnection
-            u.connectTimeout = 8000
-            u.readTimeout = 120_000
-            u.requestMethod = "POST"
-            u.doOutput = true
-            u.setRequestProperty("Content-Type", "application/octet-stream")
-            if (token != null) u.setRequestProperty("x-a2r-token", token)
-            u.setFixedLengthStreamingMode(size)
-            val inp = cr.openInputStream(uri) ?: return "مقدرتش أفتح الملف"
-            u.outputStream.use { out ->
-                inp.use { src ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) { val rd = src.read(buf); if (rd < 0) break; out.write(buf, 0, rd) }
-                }
-            }
-            val code = u.responseCode
-            if (code == 200) {
-                log(c, "out", name, size, peer.name)
-                return "اتبعت ✓ «$name» لـ «${peer.name}»"
-            }
-            return "فشل الإرسال (HTTP $code)"
-        } catch (e: Exception) {
-            return "النقل اتقطع: ${e.message ?: e.javaClass.simpleName}"
-        } finally { try { u?.disconnect() } catch (e: Exception) {} }
+        return null
     }
 }
 
+// ====================== 1.7: رسومات شاشات النقل (شريط، دايرة، رادار) ======================
+class XBar(c: Context) : View(c) {
+    var frac = 0f; set(v) { field = v.coerceIn(0f, 1f); invalidate() }
+    var color = 0xFFE6B24A.toInt(); set(v) { field = v; invalidate() }
+    private val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    private val rf = android.graphics.RectF()
+    override fun onDraw(cv: Canvas) {
+        val h = height.toFloat(); val w = width.toFloat(); val r = h / 2
+        p.color = 0xFF2B303B.toInt(); rf.set(0f, 0f, w, h); cv.drawRoundRect(rf, r, r, p)
+        if (frac > 0f) { p.color = color; val fw = maxOf(h, w * frac); if (layoutDirection == View.LAYOUT_DIRECTION_RTL) rf.set(w - fw, 0f, w, h) else rf.set(0f, 0f, fw, h); cv.drawRoundRect(rf, r, r, p) }
+    }
+}
+
+class XRing(c: Context) : View(c) {
+    var frac = 0f; set(v) { field = v.coerceIn(0f, 1f); invalidate() }
+    var big = ""; set(v) { field = v; invalidate() }
+    var small = ""; set(v) { field = v; invalidate() }
+    var color = 0xFFE6B24A.toInt()
+    var spin = false
+    private var ang = 0f
+    private val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    private val rf = android.graphics.RectF()
+    override fun onDraw(cv: Canvas) {
+        val d = minOf(width, height).toFloat(); val sw = d * 0.085f
+        val cx = width / 2f; val cy = height / 2f; val r = d / 2 - sw
+        rf.set(cx - r, cy - r, cx + r, cy + r)
+        p.style = android.graphics.Paint.Style.STROKE; p.strokeWidth = sw; p.strokeCap = android.graphics.Paint.Cap.ROUND
+        p.color = 0xFF2B303B.toInt(); cv.drawArc(rf, 0f, 360f, false, p)
+        p.color = color
+        if (spin) { cv.drawArc(rf, ang, 80f, false, p); ang = (ang + 6) % 360; postInvalidateDelayed(40) }
+        else if (frac > 0f) cv.drawArc(rf, -90f, 360f * frac, false, p)
+        p.style = android.graphics.Paint.Style.FILL; p.textAlign = android.graphics.Paint.Align.CENTER
+        p.color = Color.WHITE; p.textSize = d * 0.2f; p.typeface = Typeface.DEFAULT_BOLD
+        cv.drawText(big, cx, cy + d * 0.05f, p)
+        p.color = 0xFFBFC5D0.toInt(); p.textSize = d * 0.075f; p.typeface = Typeface.DEFAULT
+        cv.drawText(small, cx, cy + d * 0.19f, p)
+    }
+}
+
+/** الرادار: دواير + لفّة بتدوّر + الأجهزة اللي ردّت حوالين «أنا» */
+class XRadar(c: Context) : View(c) {
+    var peers: List<XPeer> = emptyList(); set(v) { field = v; invalidate() }
+    var onPick: ((XPeer) -> Unit)? = null
+    private var ang = 0f
+    private val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    private val pos = HashMap<String, android.graphics.PointF>()
+    private val colors = intArrayOf(0xFFF5D27A.toInt(), 0xFF7FD8C4.toInt(), 0xFFA8B8FF.toInt(), 0xFFD9D9D9.toInt(), 0xFFF2A0A0.toInt(), 0xFFC7A8F0.toInt())
+    private val dn = resources.displayMetrics.density
+    override fun onDraw(cv: Canvas) {
+        val w = width.toFloat(); val h = height.toFloat(); val cx = w / 2; val cy = h / 2
+        val R = minOf(w, h) / 2 - 6 * dn
+        p.style = android.graphics.Paint.Style.STROKE; p.strokeWidth = 1.2f * dn; p.color = 0x40E6B24A
+        for (k in 1..3) cv.drawCircle(cx, cy, R * k / 3, p)
+        // اللفّة
+        p.style = android.graphics.Paint.Style.FILL
+        p.shader = android.graphics.SweepGradient(cx, cy, intArrayOf(0x00E6B24A, 0x00E6B24A, 0x66E6B24A), floatArrayOf(0f, 0.8f, 1f))
+        cv.save(); cv.rotate(ang, cx, cy); cv.drawCircle(cx, cy, R, p); cv.restore()
+        p.shader = null
+        ang = (ang + 3f) % 360
+        // أنا
+        p.color = 0xFFE6B24A.toInt(); cv.drawCircle(cx, cy, 26 * dn, p)
+        p.color = 0xFF1A1405.toInt(); p.textAlign = android.graphics.Paint.Align.CENTER; p.textSize = 14 * dn; p.typeface = Typeface.DEFAULT_BOLD
+        cv.drawText("أنا", cx, cy + 5 * dn, p)
+        pos.clear()
+        val n = peers.size
+        for ((k, pr) in peers.withIndex()) {
+            val a = Math.toRadians((((pr.id.hashCode() and 0x7fffffff) % 360) * 0.3 + k * 360.0 / maxOf(1, n) - 60))
+            val rr = R * (if (k % 2 == 0) 0.72f else 0.9f) - 18 * dn
+            val x = cx + (rr * Math.cos(a)).toFloat(); val y = cy + (rr * Math.sin(a)).toFloat()
+            pos[pr.id] = android.graphics.PointF(x, y)
+            p.color = colors[(pr.id.hashCode() and 0x7fffffff) % colors.size]
+            cv.drawCircle(x, y, 24 * dn, p)
+            p.style = android.graphics.Paint.Style.STROKE; p.strokeWidth = 2 * dn; p.color = 0xFF0E1015.toInt(); cv.drawCircle(x, y, 24 * dn, p); p.style = android.graphics.Paint.Style.FILL
+            p.color = 0xFF1A1405.toInt(); p.textSize = 16 * dn
+            cv.drawText(if (pr.kind == "pc") "PC" else pr.name.trim().take(1).uppercase(Locale.ROOT), x, y + 6 * dn, p)
+            p.color = Color.WHITE; p.textSize = 12.5f * dn
+            cv.drawText(pr.name.take(18), x, y + 40 * dn, p)
+            p.color = 0xFFBFC5D0.toInt(); p.textSize = 10.5f * dn; p.typeface = Typeface.DEFAULT
+            cv.drawText(if (pr.kind == "pc") "A2R PC" else if (pr.xv >= 2) "A2R Link" else "A2R Link (قديم)", x, y + 54 * dn, p)
+            p.typeface = Typeface.DEFAULT_BOLD
+        }
+        postInvalidateDelayed(50)
+    }
+    override fun onTouchEvent(e: android.view.MotionEvent): Boolean {
+        if (e.action == android.view.MotionEvent.ACTION_UP) {
+            var best: XPeer? = null; var bd = (40 * dn) * (40 * dn)
+            for (pr in peers) { val q = pos[pr.id] ?: continue; val d = (q.x - e.x) * (q.x - e.x) + (q.y - e.y) * (q.y - e.y); if (d < bd) { bd = d; best = pr } }
+            best?.let { onPick?.invoke(it) }
+        }
+        return true
+    }
+}
+
+/** اختيار واحد في شاشة «اختار اللي هتبعته» */
+class XSel(val key: String, val uri: Uri?, val file: File?, val n: String, val s: Long, val r: String, val kind: String, val fp: String)
+
+// ====================== السيرفر (شبكة البيت بس) ======================
 object Server {
     @Volatile private var running = false
     private var ss: ServerSocket? = null
     private var udp: DatagramSocket? = null
-    private val pool = Executors.newFixedThreadPool(4) // +1 علشان عرض الملف الواقف ميهمّلش طلبات الاستهلاك
+    private val pool = Executors.newFixedThreadPool(8) // +1 علشان عرض الملف الواقف ميهمّلش طلبات الاستهلاك
     @Volatile var lastPull = 0L
     @Volatile var lastPuller = ""
 
@@ -1296,55 +2304,37 @@ object Server {
         }
     }
 
-    fun hello(): JSONObject = JSONObject().put("a2r", "link").put("name", Cfg.name).put("id", Cfg.id).put("port", HTTP_PORT).put("v", VERSION)
-
-    private fun readLine(i: InputStream): String? {
-        val sb = StringBuilder()
-        while (true) {
-            val b = i.read()
-            if (b < 0) return if (sb.isEmpty()) null else sb.toString()
-            if (b == '\n'.code) return sb.toString().trimEnd('\r')
-            sb.append(b.toChar())
-            if (sb.length > 8192) return null
-        }
-    }
+    fun hello(): JSONObject = JSONObject().put("a2r", "link").put("name", Cfg.name).put("id", Cfg.id).put("port", HTTP_PORT).put("v", VERSION).put("xv", XP.XV).put("caps", XP.CAPS)
 
     private fun handle(c: Context, k: Socket) {
         k.soTimeout = 15000
         val i = BufferedInputStream(k.getInputStream())
         val o = k.getOutputStream()
         if (!Pure.isLan(k.inetAddress)) return send(o, 403, JSONObject().put("error", "not_lan"))
-        val first = readLine(i) ?: return
-        val parts = first.split(' ')
-        if (parts.size < 2) return
-        val method = parts[0]
-        val target = parts[1]
-        val headers = HashMap<String, String>()
-        while (true) {
-            val l = readLine(i) ?: break
-            if (l.isEmpty()) break
-            val j = l.indexOf(':'); if (j > 0) headers[l.substring(0, j).trim().lowercase(Locale.ROOT)] = l.substring(j + 1).trim()
+        val r = XP.readHead(i) ?: return
+        val method = r.method
+        val path = r.path
+        val headers = r.headers
+        val q = r.q
+        val ip = k.inetAddress.hostAddress ?: ""
+        val n = r.len
+        // 1.7: نقل الملفات (بروتوكول 2 + القديم) — البايتات بتتكتب على التخزين على طول (مش في الذاكرة)
+        if (path.startsWith("/x2/") || path == "/file/offer" || (path == "/file" && method == "POST")) {
+            Xfer.init(c)
+            if (XRoutes.isUpload(r)) k.soTimeout = 60_000
+            try { XRoutes.handle(Xfer.recv, r, i, o, ip) } finally { Xfer.kick() }
+            return
         }
-        val path = target.substringBefore('?')
-        val q = HashMap<String, String>()
-        if (target.contains('?')) for (kv in target.substringAfter('?').split('&')) { val a = kv.split('=', limit = 2); if (a.size == 2) q[Uri.decode(a[0])] = Uri.decode(a[1]) }
-        val isUpload = path == "/file" && method == "POST"
-        val n = (headers["content-length"]?.toLongOrNull() ?: 0L)
-        if (!isUpload && n > 64 * 1024) return send(o, 413, JSONObject().put("error", "too_big"))
-        if (isUpload && (n <= 0 || n > Xfer.MAX_FILE)) return send(o, 411, JSONObject().put("error", "bad_length"))
-        // الرفع بيتحقق من العرض المقبول الأول، وبعدين البايتات بتتكتب على التخزين على طول (مش في الذاكرة)
-        if (isUpload) return fileReceive(c, o, k, i, n, q)
-        val body = ByteArray(n.toInt()); var got = 0
-        while (got < n) { val r = i.read(body, got, n.toInt() - got); if (r < 0) break; got += r }
+        if (n > 64 * 1024) return send(o, 413, JSONObject().put("error", "too_big"))
+        val body = XP.readBody(i, n.toInt())
         when {
             path == "/hello" -> send(o, 200, hello())
-            path == "/pair" && method == "POST" -> pair(o, String(body, Charsets.UTF_8), k.inetAddress.hostAddress ?: "")
-            path == "/file/offer" && method == "POST" -> return fileOffer(c, o, k, String(body, Charsets.UTF_8), headers)
+            path == "/pair" && method == "POST" -> pair(o, String(body, Charsets.UTF_8), ip)
             !Cfg.tokenOk(headers["x-a2r-token"]) -> send(o, 401, JSONObject().put("error", "need_pair"))
             path == "/usage" -> {
                 val days = q["days"]?.toIntOrNull() ?: 31
                 val since = q["since"]?.toLongOrNull() ?: 0L
-                lastPull = System.currentTimeMillis(); lastPuller = k.inetAddress.hostAddress ?: ""
+                lastPull = System.currentTimeMillis(); lastPuller = ip
                 send(o, 200, Usage.report(c, days, since))
             }
             path == "/rules" && method == "POST" -> {
@@ -1383,41 +2373,6 @@ object Server {
         send(o, 200, JSONObject().put("token", t).put("name", Cfg.name).put("id", Cfg.id))
     }
 
-    /** 1.5: عرض ملف من جهاز تاني — من غير توكن (LAN بس)، القرار للمستقبل (قبول/رفض). الرد بيتأخر لحد القرار. */
-    private fun fileOffer(c: Context, o: OutputStream, k: Socket, bodyS: String, headers: HashMap<String, String>) {
-        val j = try { JSONObject(bodyS) } catch (e: Exception) { JSONObject() }
-        val size = j.optLong("size", -1)
-        if (size <= 0 || size > Xfer.MAX_FILE) return send(o, 400, JSONObject().put("error", "bad_size"))
-        // 1.5.3: من غير ربط — أي جهاز A2R على نفس الواي فاي يقدر يبعت «عرض»، والقبول/الرفض هو الحماية.
-        // العرض ده بيدي حق «ملف واحد بعد القبول» بس — مش /usage ولا /rules (دول لسه بتوكن A2R Home).
-        val ip = k.inetAddress.hostAddress ?: ""
-        var from = j.optString("from").replace(Regex("[\\x00-\\x1f]"), " ").trim().take(30)
-        if (from.isEmpty()) from = "جهاز"
-        if (ip.isNotEmpty()) from = "$from ($ip)"
-        val off = Xfer.offerWait(c, from, j.optString("name"), size, ip)
-        if (off == null) return send(o, 409, JSONObject().put("error", "busy"))
-        if (off.accept) send(o, 200, JSONObject().put("accept", true).put("id", off.id).put("key", off.key))
-        else send(o, 200, JSONObject().put("accept", false))
-    }
-
-    /** 1.5: استقبال البايتات بعد القبول بس (العرض بيتستهلك مرة واحدة) → Download/A2R. */
-    private fun fileReceive(c: Context, o: OutputStream, k: Socket, i: InputStream, n: Long, q: HashMap<String, String>) {
-        val off = Xfer.takeAccepted(q["id"] ?: "", q["key"] ?: "", k.inetAddress.hostAddress ?: "")
-        if (off == null) return send(o, 403, JSONObject().put("error", "no_offer"))
-        if (n != off.size) return send(o, 400, JSONObject().put("error", "size_mismatch"))
-        if (Build.VERSION.SDK_INT < 29 && !Perm.has(c, Manifest.permission.WRITE_EXTERNAL_STORAGE))
-            return send(o, 403, JSONObject().put("error", "no_storage_perm"))
-        k.soTimeout = 60_000
-        try {
-            val (name, uri) = Xfer.save(c, i, n, off.fName)
-            Xfer.log(c, "in", name, n, off.from, uri)
-            Xfer.notifyDone(c, off.from, name, n, uri)
-            send(o, 200, JSONObject().put("ok", true).put("name", name))
-        } catch (e: Exception) {
-            send(o, 500, JSONObject().put("error", "save_failed"))
-        }
-    }
-
     private fun send(o: OutputStream, code: Int, j: JSONObject) {
         val b = j.toString().toByteArray(Charsets.UTF_8)
         val st = when (code) { 200 -> "OK"; 401 -> "Unauthorized"; 403 -> "Forbidden"; 404 -> "Not Found"; else -> "Error" }
@@ -1441,6 +2396,9 @@ object Server {
 object Ui {
     @Volatile var hook: (() -> Unit)? = null
     fun changed() { val h = hook ?: return; Handler(Looper.getMainLooper()).post { h() } }
+    // 1.7: تحديث خفيف كل ثانية وقت النقل (الأرقام بس — مش بناء الشاشة كلها)
+    @Volatile var tickHook: (() -> Unit)? = null
+    fun tick() { val h = tickHook ?: return; Handler(Looper.getMainLooper()).post { h() } }
 }
 
 // ====================== الخدمة اللي شغالة في الخلفية ======================
@@ -1482,7 +2440,7 @@ class LinkService : Service() {
     private var pkgRx: BroadcastReceiver? = null
     private val tick = object : Runnable {
         override fun run() {
-            Thread { try { Usage.snapshot(this@LinkService) } catch (e: Exception) {}; dailyPrune() }.start()
+            Thread { try { Usage.snapshot(this@LinkService) } catch (e: Exception) {}; dailyPrune(); try { Xfer.init(this@LinkService); Xfer.store.purge() } catch (e: Exception) {} }.start()
             h.postDelayed(this, 15 * 60_000L)
         }
     }
@@ -1494,6 +2452,7 @@ class LinkService : Service() {
         CrashLog.install(this)
         Cfg.init(this)
         goForeground()
+        Xfer.init(this)
         Server.start(this)
         try {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
@@ -1517,7 +2476,21 @@ class LinkService : Service() {
         h.post(tick)
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // 1.7: أزرار إشعارات النقل (قبول/رفض/إلغاء) من غير ما التطبيق يتفتح
+        val id = intent?.getStringExtra("offer")
+        if (id != null) {
+            Xfer.init(this)
+            when (intent.action) {
+                "x2_accept" -> Xfer.recv.decide(id, true)
+                "x2_reject" -> Xfer.recv.decide(id, false)
+                "x2_cancel_in" -> Xfer.recv.cancel(id, "me")
+                "x2_cancel_out" -> Xfer.job(id)?.cancel()
+            }
+            Xfer.kick(); Ui.changed()
+        }
+        return START_STICKY
+    }
 
     override fun onDestroy() {
         h.removeCallbacks(tick)
@@ -2154,12 +3127,15 @@ class MainActivity : Activity() {
         Cfg.init(this)
         window.statusBarColor = BG
         LinkService.start(this)
-        val sv = ScrollView(this); sv.setBackgroundColor(BG)
+        Xfer.init(this)
+        sv = ScrollView(this); sv.setBackgroundColor(BG)
         root = LinearLayout(this); root.orientation = LinearLayout.VERTICAL
         root.layoutDirection = View.LAYOUT_DIRECTION_RTL
         root.setPadding(dp(14), dp(14), dp(14), dp(24))
         sv.addView(root)
-        setContentView(sv)
+        frame = android.widget.FrameLayout(this); frame.setBackgroundColor(BG)
+        frame.addView(sv, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        setContentView(frame)
         handleXferIntent(intent)
         // تحديث: بيدوّر بهدوء مرة لما التطبيق يفتح، والسؤال بيظهر في الشاشة الرئيسية بس
         upd = Upd(this).also { u -> u.canAsk = { page == 0 && !isFinishing }; u.onOpen() }
@@ -2171,8 +3147,11 @@ class MainActivity : Activity() {
         i ?: return
         val id = i.getStringExtra("offer") ?: return
         when (i.action) {
-            "xfer_accept" -> { Xfer.resolve(id, true); toast("اتقبل ✓ — النقل بدأ") }
-            "xfer_reject" -> { Xfer.resolve(id, false); toast("اترفض") }
+            "xfer_accept", "x2_accept" -> { Xfer.recv.decide(id, true); Xfer.kick(); toast("اتقبل ✓ — النقل بدأ"); viewIn = id; viewJob = null; page = 4 }
+            "xfer_reject", "x2_reject" -> { Xfer.recv.decide(id, false); Xfer.kick(); toast("اترفض") }
+            "x2_ask" -> { if (page != 1) page = 5 }
+            "x2_view" -> { if (Xfer.job(id) != null) { viewJob = id; viewIn = null } else { viewIn = id; viewJob = null }; if (page != 1) page = 4 }
+            "x2_history" -> { if (page != 1) page = 6 }
         }
         i.action = ""
         i.removeExtra("offer")
@@ -2180,7 +3159,7 @@ class MainActivity : Activity() {
     }
 
     override fun onResume() {
-        super.onResume(); Ui.hook = { build() }
+        super.onResume(); resumed = true; Ui.hook = { onUiChanged() }; Ui.tickHook = { onUiChanged() }
         // 1.6: الإعدادات بتتقفل لوحدها لو التطبيق فضل برّه أكتر من 3 دقايق
         if (page == 1 && System.currentTimeMillis() - Prot.lastUnlock > 3 * 60_000L) { page = 0; Prot.lock() }
         build()
@@ -2190,9 +3169,15 @@ class MainActivity : Activity() {
     @Deprecated("Activity.onBackPressed")
     override fun onBackPressed() {
         if (page == 1) { page = 0; Prot.lock(); build(); return }
+        // 1.7: شاشات النقل — الرجوع خطوة لورا
+        when (page) {
+            2 -> { sel.clear(); preferPeer = null; page = 0; build(); return }
+            3 -> { page = 2; build(); return }
+            4, 5, 6 -> { page = 0; build(); return }
+        }
         @Suppress("DEPRECATION") super.onBackPressed()
     }
-    override fun onPause() { super.onPause(); Ui.hook = null }
+    override fun onPause() { super.onPause(); resumed = false; Ui.hook = null; Ui.tickHook = null }
 
     private fun tv(t: String, size: Float = 14f, color: Int = Color.WHITE, bold: Boolean = false, center: Boolean = false): TextView =
         TextView(this).apply {
@@ -2251,8 +3236,14 @@ class MainActivity : Activity() {
     private fun showLinkCard(): Boolean = Cfg.tokens().length() == 0
 
     private fun build() {
+        live.clear(); radarView = null; nearbyBox = null
+        if (page == 2) { showPick(); return }
+        pickView?.let { frame.removeView(it); pickView = null }
+        sv.visibility = View.VISIBLE
         root.removeAllViews()
+        sig = stateSig()
         if (page == 1) { if (Prot.hasPass) { buildSettings(); return } else page = 0 }
+        when (page) { 3 -> { buildRadar(); return }; 4 -> { buildTransfer(); return }; 5 -> { buildReceive(); return }; 6 -> { buildHistory(); return } }
         // العنوان + ⋮
         val top = LinearLayout(this); top.orientation = LinearLayout.HORIZONTAL; top.gravity = Gravity.CENTER_VERTICAL
         val head = LinearLayout(this); head.orientation = LinearLayout.VERTICAL; head.gravity = Gravity.CENTER_HORIZONTAL
@@ -2286,47 +3277,8 @@ class MainActivity : Activity() {
             root.addView(nc)
         }
 
-        // 1.5: نقل الملفات بين أجهزة A2R
-        val xc = card()
-        // 1.5.2: شكل مميز لنقل الملفات (مختلف عن أزرار الصلاحيات)
-        xc.background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xFF2A2412.toInt(), SURF)).apply { cornerRadius = dp(18).toFloat(); setStroke(dp(2), GOLD) }
-        xc.setPadding(dp(14), dp(14), dp(14), dp(14))
-        xc.addView(tv("⇅  نقل الملفات", 18f, GOLD, true))
-        val off = Xfer.pending()
-        if (off != null) {
-            val oc = LinearLayout(this); oc.orientation = LinearLayout.VERTICAL
-            oc.background = GradientDrawable().apply { setColor(SURF2); cornerRadius = dp(14).toFloat(); setStroke(dp(1), GOLD) }
-            oc.setPadding(dp(10), dp(8), dp(10), dp(8))
-            oc.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) }
-            oc.addView(tv("وصلك طلب ملف من ${off.from}", 14f, GOLD, true))
-            oc.addView(tv("${off.fName} — ${Pure.fmtBytes(off.size)}", 13f))
-            val rowB = LinearLayout(this); rowB.orientation = LinearLayout.HORIZONTAL
-            val acc = btn("قبول", true) { Xfer.resolve(off.id, true); toast("اتقبل ✓ — النقل بدأ"); build() }
-            acc.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { topMargin = dp(6); marginEnd = dp(4) }
-            val rej = btn("رفض") { Xfer.resolve(off.id, false); toast("اترفض"); build() }
-            rej.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { topMargin = dp(6); marginStart = dp(4) }
-            rowB.addView(acc); rowB.addView(rej)
-            oc.addView(rowB)
-            xc.addView(oc)
-        }
-        if (Xfer.lastStatus.isNotEmpty()) xc.addView(tv(Xfer.lastStatus, 12.5f, MUTED))
-        xc.addView(tv("ابعت واستقبل ملفات مع أي جهاز عليه A2R على نفس الواي فاي — من غير كود. الجهاز التاني بيوصله طلب (قبول/رفض) فيه اسمك ورقمك على الشبكة والملف، والمستلم بيتحفظ في Download/A2R.", 12.5f, MUTED))
-        xc.addView(sendBtn("⬆   ابعت ملف") { pickFile() })
-        val hist = Xfer.history(this)
-        if (hist.length() > 0) {
-            xc.addView(tv("آخر الملفات:", 13f, MUTED))
-            for (idx in hist.length() - 1 downTo maxOf(0, hist.length() - 8)) {
-                val h = hist.getJSONObject(idx)
-                xc.addView(tv((if (h.optString("d") == "in") "⬇ وصلك" else "⬆ بعتّ") + " «" + h.optString("n") + "» (" + Pure.fmtBytes(h.optLong("s")) + ")" +
-                    (if (h.optString("o").isNotEmpty()) " — " + h.optString("o") else "") + "  " + android.text.format.DateFormat.format("dd/MM HH:mm", h.optLong("t")), 12.5f))
-                if (h.optString("d") == "in" && h.optString("u").isNotEmpty()) xc.addView(btn("فتح «" + h.optString("n") + "»") { openFile(h.optString("u"), h.optString("n")) })
-            }
-        }
-        if (Build.VERSION.SDK_INT >= 33 && !Perm.notif(this))
-            xc.addView(permBtn("اسمح بالإشعارات (علشان طلبات الملفات توصلك)") { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10) })
-        if (Build.VERSION.SDK_INT in 23..28 && !Perm.has(this, Manifest.permission.WRITE_EXTERNAL_STORAGE))
-            xc.addView(permBtn("اسمح بحفظ الملفات المستلمة") { requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 9) })
-        root.addView(xc)
+        // 1.7: نقل الملفات — إرسال/استقبال كبار + أجهزة جنبك + آخر النقل
+        homeXfer()
 
         // الصلاحيات
         val pc = card()
@@ -2540,6 +3492,7 @@ class MainActivity : Activity() {
         lockB.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         top.addView(lockB)
         root.addView(top)
+        trustedCard()
 
         // الجهاز
         val dc = card()
@@ -2676,57 +3629,1018 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    // ---------- 1.5: نقل الملفات ----------
-    // 1.5.3: اختيار الملف من أي مدير ملفات/تطبيق على الموبايل (قايمة النظام «افتح بـ»)، ومن أكتر من ملف مرة واحدة
-    private fun pickFile() {
-        val get = Intent(Intent.ACTION_GET_CONTENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
-            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+    // ====================== 1.7: نقل الملفات (الشاشات) ======================
+    private lateinit var frame: android.widget.FrameLayout
+    private lateinit var sv: ScrollView
+    private var pickView: View? = null
+    private val sel = LinkedHashMap<String, XSel>()
+    private var pickTab = 0
+    private var viewJob: String? = null
+    private var viewIn: String? = null
+    private val live = ArrayList<() -> Unit>()
+    private var sig = ""
+    private var lastAsk = ""
+    private var trustBox = false
+    private var histFilter = 0
+    @Volatile private var resumed = false
+    private var radarPeers = LinkedHashMap<String, Pair<XPeer, Long>>()
+    private var radarView: XRadar? = null
+    private var radarMsg: TextView? = null
+    private var nearbyBox: LinearLayout? = null
+    private val thumbs = object : android.util.LruCache<String, Bitmap>(maxOf(2 * 1024, (Runtime.getRuntime().maxMemory() / 1024 / 12).toInt())) {
+        override fun sizeOf(k: String, v: Bitmap) = maxOf(1, v.byteCount / 1024)
+    }
+    private val loader = Executors.newFixedThreadPool(2)
+
+    private fun stateSig(): String {
+        val sb = StringBuilder()
+        Xfer.recv.asking()?.let { sb.append("A").append(it.id) }
+        for (o in Xfer.recv.snapshot()) sb.append(o.id).append(o.state[0]).append(if (o.startAt > 0) "s" else "")
+        for (j in Xfer.jobs) sb.append(j.id).append(j.state)
+        sb.append(Xfer.history().length()).append(Xfer.trusted().length())
+        return sb.toString()
+    }
+
+    private fun onUiChanged() {
+        val a = Xfer.recv.asking()
+        if (a != null && a.id != lastAsk && page in intArrayOf(0, 3, 4, 5, 6)) { lastAsk = a.id; trustBox = false; page = 5; build(); return }
+        val s = stateSig()
+        if (s != sig && page != 2) build() else runLive()
+    }
+    private fun runLive() { for (f in ArrayList(live)) try { f() } catch (e: Exception) {} }
+
+    private fun hasMedia(): Boolean = if (Build.VERSION.SDK_INT >= 33)
+        Perm.has(this, "android.permission.READ_MEDIA_IMAGES") || (Build.VERSION.SDK_INT >= 34 && Perm.has(this, "android.permission.READ_MEDIA_VISUAL_USER_SELECTED"))
+    else Perm.has(this, Manifest.permission.READ_EXTERNAL_STORAGE)
+    private fun askMedia() {
+        if (Build.VERSION.SDK_INT >= 33) requestPermissions(if (Build.VERSION.SDK_INT >= 34) arrayOf("android.permission.READ_MEDIA_IMAGES", "android.permission.READ_MEDIA_VIDEO", "android.permission.READ_MEDIA_VISUAL_USER_SELECTED")
+            else arrayOf("android.permission.READ_MEDIA_IMAGES", "android.permission.READ_MEDIA_VIDEO"), 11)
+        else if (Build.VERSION.SDK_INT >= 23) requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), 11)
+    }
+
+    private fun lp(w: Int, h: Int, wt: Float = 0f) = LinearLayout.LayoutParams(w, h, wt)
+    private val MP = ViewGroup.LayoutParams.MATCH_PARENT
+    private val WC = ViewGroup.LayoutParams.WRAP_CONTENT
+
+    private fun rounded(color: Int, r: Int, stroke: Int = 0, sc: Int = 0) = GradientDrawable().apply { setColor(color); cornerRadius = dp(r).toFloat(); if (stroke > 0) setStroke(dp(stroke), sc) }
+
+    private fun badge(name: String, isDir: Boolean = false, cnt: Int = 1): TextView {
+        val ext = name.substringAfterLast('.', "").uppercase(Locale.ROOT).take(4)
+        val k = Xfer.kindOf(name)
+        val col = when {
+            isDir -> 0xFF5A5F6B.toInt(); cnt > 1 -> 0xFF4A6FA5.toInt(); k == "img" -> 0xFF4A6FA5.toInt(); k == "vid" -> 0xFF6B4BA8.toInt()
+            k == "app" -> 0xFF2F8F7A.toInt(); k == "aud" -> 0xFFB7782A.toInt(); ext == "PDF" -> 0xFFA5524A.toInt()
+            ext.startsWith("XL") || ext == "CSV" -> 0xFF3E7D4E.toInt(); ext.startsWith("DOC") -> 0xFF3F64A8.toInt(); else -> 0xFF5A5F6B.toInt()
         }
-        try {
-            startActivityForResult(Intent.createChooser(get, "اختار الملف من…"), 77)
-        } catch (e: Exception) {
-            try {
-                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"; putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true) }, 77)
-            } catch (x: Exception) { toast("مفيش مدير ملفات على الجهاز") }
+        return TextView(this).apply {
+            text = if (isDir) "📁" else if (cnt > 1) "$cnt" else ext.ifEmpty { "?" }
+            textSize = if (cnt > 1) 15f else 11.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            background = rounded(col, 12)
+            layoutParams = lp(dp(44), dp(44)).apply { marginEnd = dp(10) }
         }
     }
 
+    private fun chip(t: String, on: Boolean, click: () -> Unit): TextView = TextView(this).apply {
+        text = t; textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+        setTextColor(if (on) 0xFF1A1405.toInt() else 0xFFE6E8EC.toInt())
+        background = rounded(if (on) GOLD else SURF2, 18)
+        setPadding(dp(14), dp(7), dp(14), dp(7))
+        layoutParams = lp(WC, WC).apply { marginEnd = dp(6) }
+        setOnClickListener { click() }
+    }
+
+    private fun topBar(title: String, onBack: () -> Unit, extra: View? = null): LinearLayout {
+        val top = LinearLayout(this); top.orientation = LinearLayout.HORIZONTAL; top.gravity = Gravity.CENTER_VERTICAL
+        val t = tv(title, 21f, Color.WHITE, true); t.layoutParams = lp(0, WC, 1f)
+        top.addView(t)
+        extra?.let { top.addView(it) }
+        top.addView(TextView(this).apply { text = "✕"; textSize = 22f; setTextColor(MUTED); gravity = Gravity.CENTER; layoutParams = lp(dp(44), dp(44)); setOnClickListener { onBack() } })
+        return top
+    }
+
+    private fun goPage(p: Int) { page = p; build() }
+
+    // ---------------- الشاشة الرئيسية: كارت النقل ----------------
+    private fun homeXfer() {
+        val xc = card()
+        xc.background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xFF2A2412.toInt(), SURF)).apply { cornerRadius = dp(18).toFloat(); setStroke(dp(2), GOLD) }
+        xc.setPadding(dp(14), dp(14), dp(14), dp(14))
+        xc.addView(tv("⇅  نقل الملفات", 18f, GOLD, true))
+        val row = LinearLayout(this); row.orientation = LinearLayout.HORIZONTAL
+        row.layoutParams = lp(MP, dp(118)).apply { topMargin = dp(10) }
+        fun tile(icon: String, label: String, filled: Boolean, on: () -> Unit) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            background = if (filled) GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(0xFFC98F22.toInt(), GOLD, 0xFFF5D27A.toInt())).apply { cornerRadius = dp(18).toFloat() }
+                else rounded(0xFF15181E.toInt(), 18, 2, GOLD)
+            addView(tv(icon, 24f, if (filled) 0xFF1A1405.toInt() else GOLD, true, true))
+            addView(tv(label, 21f, if (filled) 0xFF1A1405.toInt() else GOLD, true, true))
+            setOnClickListener { on() }
+        }
+        val send = tile("⬆", "إرسال", true) { sel.clear(); goPage(2) }
+        send.layoutParams = lp(0, MP, 1f).apply { marginEnd = dp(5) }
+        val recvT = tile("⬇", "استقبال", false) { goPage(5) }
+        recvT.layoutParams = lp(0, MP, 1f).apply { marginStart = dp(5) }
+        row.addView(send); row.addView(recvT)
+        xc.addView(row)
+        // جاهز للاستقبال
+        val pill = LinearLayout(this); pill.orientation = LinearLayout.HORIZONTAL; pill.gravity = Gravity.CENTER_VERTICAL
+        pill.background = rounded(0xFF15181E.toInt(), 14, 1, 0x22FFFFFF)
+        pill.setPadding(dp(12), dp(10), dp(12), dp(10)); pill.layoutParams = lp(MP, WC).apply { topMargin = dp(10) }
+        pill.addView(tv("●  ", 13f, OK, true))
+        pill.addView(tv("جاهز للاستقبال باسم «${Cfg.name}»", 13.5f, Color.WHITE))
+        xc.addView(pill)
+        // طلب مستني
+        Xfer.recv.asking()?.let { a ->
+            val b = btn("📥 «${a.from}» عايز يبعتلك ${Xfer.offerLine(a)} — افتح") { goPage(5) }
+            xc.addView(b)
+        }
+        // نقل شغال
+        for (j in Xfer.jobs.filter { it.active() }) xc.addView(miniRow("⬆ لـ «${j.peer.name}»", { j.got() to j.total }, { j.state }) { viewJob = j.id; viewIn = null; goPage(4) })
+        for (o in Xfer.recv.snapshot().filter { it.state == "accepted" }) xc.addView(miniRow("⬇ من «${o.from}»", { o.got() to o.total }, { o.state }) { viewIn = o.id; viewJob = null; goPage(4) })
+        if (Xfer.lastStatus.isNotEmpty()) xc.addView(tv(Xfer.lastStatus, 12.5f, MUTED))
+        // أجهزة جنبك
+        xc.addView(tv("أجهزة جنبك", 14f, Color.WHITE, true).apply { setPadding(0, dp(10), 0, 0) })
+        val nb = LinearLayout(this); nb.orientation = LinearLayout.HORIZONTAL
+        val hs = android.widget.HorizontalScrollView(this); hs.isHorizontalScrollBarEnabled = false; hs.addView(nb)
+        xc.addView(hs); nearbyBox = nb
+        fillNearby()
+        // آخر النقل
+        val groups = histGroups(0).take(3)
+        if (groups.isNotEmpty()) {
+            xc.addView(tv("آخر النقل", 14f, Color.WHITE, true).apply { setPadding(0, dp(10), 0, 0) })
+            for (g in groups) xc.addView(histRow(g))
+        }
+        val r2 = LinearLayout(this); r2.orientation = LinearLayout.HORIZONTAL
+        val hb = btn("🕘  السجل") { histFilter = 0; goPage(6) }; hb.layoutParams = lp(0, WC, 1f).apply { topMargin = dp(8); marginEnd = dp(4) }
+        val fb = btn("📁  المستلمة") { openRecvFolder() }; fb.layoutParams = lp(0, WC, 1f).apply { topMargin = dp(8); marginStart = dp(4) }
+        r2.addView(hb); r2.addView(fb); xc.addView(r2)
+        if (Build.VERSION.SDK_INT >= 33 && !Perm.notif(this))
+            xc.addView(permBtn("اسمح بالإشعارات (علشان طلبات الملفات توصلك)") { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10) })
+        if (Build.VERSION.SDK_INT in 23..28 && !Perm.has(this, Manifest.permission.WRITE_EXTERNAL_STORAGE))
+            xc.addView(permBtn("اسمح بحفظ الملفات المستلمة") { requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 9) })
+        root.addView(xc)
+        if (System.currentTimeMillis() - Xfer.nearbyAt > 12_000) Thread { val l = Xfer.scan(1500); Xfer.nearby = l; Xfer.nearbyAt = System.currentTimeMillis(); runOnUiThread { fillNearby() } }.start()
+    }
+
+    private fun fillNearby() {
+        val nb = nearbyBox ?: return
+        nb.removeAllViews()
+        if (Xfer.nearby.isEmpty()) { nb.addView(tv(if (Xfer.nearbyAt == 0L) "بيدوّر…" else "مفيش أجهزة A2R ظاهرة دلوقتي", 12.5f, MUTED)); return }
+        for (p in Xfer.nearby) {
+            val v = LinearLayout(this); v.orientation = LinearLayout.VERTICAL; v.gravity = Gravity.CENTER_HORIZONTAL
+            v.setPadding(dp(6), dp(6), dp(6), dp(2)); v.layoutParams = lp(dp(84), WC)
+            v.addView(TextView(this).apply {
+                text = if (p.kind == "pc") "PC" else p.name.trim().take(1).uppercase(Locale.ROOT); textSize = 18f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                setTextColor(0xFF1A1405.toInt()); background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(if (p.kind == "pc") 0xFFD9D9D9.toInt() else 0xFFF5D27A.toInt()) }
+                layoutParams = LinearLayout.LayoutParams(dp(50), dp(50))
+            })
+            v.addView(tv(p.name.take(14), 11.5f, Color.WHITE, center = true))
+            v.setOnClickListener { sel.clear(); toast("اختار اللي هتبعته لـ «${p.name}»"); preferPeer = p; goPage(2) }
+            nb.addView(v)
+        }
+    }
+    private var preferPeer: XPeer? = null
+
+    private fun miniRow(title: String, prog: () -> Pair<Long, Long>, st: () -> String, on: () -> Unit): LinearLayout {
+        val r = LinearLayout(this); r.orientation = LinearLayout.VERTICAL
+        r.background = rounded(SURF2, 14, 1, 0x55E6B24A); r.setPadding(dp(12), dp(8), dp(12), dp(10))
+        r.layoutParams = lp(MP, WC).apply { topMargin = dp(8) }
+        val t = tv(title, 13.5f, Color.WHITE, true); r.addView(t)
+        val bar = XBar(this); bar.layoutParams = lp(MP, dp(7)).apply { topMargin = dp(6) }; r.addView(bar)
+        val upd = { val (g, tt) = prog(); bar.frac = if (tt > 0) g.toFloat() / tt else 0f; t.text = title + "  •  " + (if (st() == "waiting") "مستني القبول" else "${if (tt > 0) g * 100 / tt else 0}%") }
+        upd(); live.add(upd)
+        r.setOnClickListener { on() }
+        return r
+    }
+
+    // ---------------- اختيار الملفات ----------------
+    private val TABS = arrayOf("صور", "فيديو", "تطبيقات", "ملفات", "مستندات")
+    private var selInfo: TextView? = null
+    private var selNext: Button? = null
+
+    private fun selSum(): Long = sel.values.fold(0L) { a, s -> a + s.s }
+    private fun updSel() {
+        selInfo?.text = "${sel.size} ${if (sel.size == 1) "ملف متحدد" else "ملفات متحددة"}\nالحجم ${XP.fmtBytes(selSum())}"
+        selNext?.isEnabled = sel.isNotEmpty(); selNext?.alpha = if (sel.isEmpty()) 0.5f else 1f
+    }
+
+    private fun showPick() {
+        sv.visibility = View.GONE
+        pickView?.let { frame.removeView(it) }
+        val v = LinearLayout(this); v.orientation = LinearLayout.VERTICAL; v.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        v.setBackgroundColor(BG); v.setPadding(dp(12), dp(12), dp(12), dp(10))
+        v.addView(topBar("اختار اللي هتبعته", { sel.clear(); goPage(0) }))
+        val tabs = LinearLayout(this); tabs.orientation = LinearLayout.HORIZONTAL
+        for ((k, t) in TABS.withIndex()) tabs.addView(chip(t, k == pickTab) { pickTab = k; showPick() })
+        val hs = android.widget.HorizontalScrollView(this); hs.isHorizontalScrollBarEnabled = false; hs.addView(tabs)
+        hs.layoutParams = lp(MP, WC).apply { topMargin = dp(6); bottomMargin = dp(6) }
+        v.addView(hs)
+        val content = android.widget.FrameLayout(this); content.layoutParams = lp(MP, 0, 1f)
+        v.addView(content)
+        // تحت: العدد والحجم + التالي
+        val bot = LinearLayout(this); bot.orientation = LinearLayout.HORIZONTAL; bot.gravity = Gravity.CENTER_VERTICAL
+        bot.background = rounded(SURF, 16, 1, 0x22FFFFFF); bot.setPadding(dp(14), dp(10), dp(14), dp(10))
+        bot.layoutParams = lp(MP, WC).apply { topMargin = dp(8) }
+        val info = tv("", 14f, Color.WHITE, true); info.layoutParams = lp(0, WC, 1f); bot.addView(info); selInfo = info
+        val nx = sendBtn("التالي ←") { if (sel.isNotEmpty()) { if (preferPeer != null) { val p = preferPeer!!; preferPeer = null; startSend(p) } else goPage(3) } }
+        nx.layoutParams = lp(WC, WC); nx.setPadding(dp(22), dp(10), dp(22), dp(10)); bot.addView(nx); selNext = nx
+        v.addView(bot)
+        frame.addView(v, android.widget.FrameLayout.LayoutParams(MP, MP))
+        pickView = v
+        updSel()
+        when (pickTab) { 0 -> mediaTab(content, false); 1 -> mediaTab(content, true); 2 -> appsTab(content); 3 -> filesTab(content, false); else -> filesTab(content, true) }
+    }
+
+    private fun msgBox(content: android.widget.FrameLayout, msg: String, vararg btns: Pair<String, () -> Unit>) {
+        val b = LinearLayout(this); b.orientation = LinearLayout.VERTICAL; b.setPadding(dp(8), dp(20), dp(8), dp(8))
+        b.addView(tv(msg, 14f, MUTED, center = true))
+        for ((t, f) in btns) b.addView(btn(t) { f() })
+        val s = ScrollView(this); s.addView(b); content.addView(s)
+    }
+
+    private fun systemPicker(type: String, mimes: Array<String>? = null) {
+        if (Build.VERSION.SDK_INT >= 33 && (type == "image/*" || type == "video/*")) {
+            try {
+                startActivityForResult(Intent("android.provider.action.PICK_IMAGES").apply {
+                    if (type == "video/*") this.type = "video/*"
+                    putExtra("android.provider.extra.PICK_IMAGES_MAX", 100)
+                }, 77); return
+            } catch (e: Exception) {}
+        }
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE); this.type = type; putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            if (mimes != null) putExtra(Intent.EXTRA_MIME_TYPES, mimes)
+        }
+        try { startActivityForResult(i, 77) } catch (e: Exception) {
+            try { startActivityForResult(Intent.createChooser(Intent(Intent.ACTION_GET_CONTENT).apply { addCategory(Intent.CATEGORY_OPENABLE); this.type = type; putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true) }, "اختار من…"), 77) }
+            catch (x: Exception) { toast("مفيش مدير ملفات على الجهاز") }
+        }
+    }
+
+    private class Media(val ids: LongArray, val names: Array<String>, val sizes: LongArray, val dur: LongArray, val mod: LongArray)
+
+    private fun mediaTab(content: android.widget.FrameLayout, video: Boolean) {
+        val pickerName = if (video) "اختار فيديوهات من منتقي النظام" else "اختار صور من منتقي النظام"
+        if (!hasMedia()) {
+            msgBox(content, "علشان الصور والفيديوهات تظهر هنا محتاج إذن «الصور والفيديو». أو استخدم منتقي النظام من غير أي إذن.",
+                "اسمح بالصور والفيديو" to { askMedia() }, pickerName to { systemPicker(if (video) "video/*" else "image/*") })
+            return
+        }
+        val wrap = LinearLayout(this); wrap.orientation = LinearLayout.VERTICAL
+        val head = LinearLayout(this); head.orientation = LinearLayout.HORIZONTAL; head.gravity = Gravity.CENTER_VERTICAL
+        val cnt = tv("بيحمّل…", 12.5f, MUTED); cnt.layoutParams = lp(0, WC, 1f); head.addView(cnt)
+        val allB = tv("حدد الكل", 13f, GOLD, true); allB.setPadding(dp(8), dp(6), dp(8), dp(6)); head.addView(allB)
+        val sysB = tv("منتقي النظام", 13f, GOLD, true); sysB.setPadding(dp(8), dp(6), dp(8), dp(6)); sysB.setOnClickListener { systemPicker(if (video) "video/*" else "image/*") }; head.addView(sysB)
+        wrap.addView(head)
+        val grid = android.widget.GridView(this); grid.numColumns = 3; grid.horizontalSpacing = dp(6); grid.verticalSpacing = dp(6)
+        grid.stretchMode = android.widget.GridView.STRETCH_COLUMN_WIDTH; grid.layoutParams = lp(MP, 0, 1f)
+        wrap.addView(grid)
+        content.addView(wrap)
+        val tab = pickTab
+        Thread {
+            val m = queryMedia(video)
+            runOnUiThread {
+                if (page != 2 || pickTab != tab) return@runOnUiThread
+                cnt.text = "${m.ids.size} ${if (video) "فيديو" else "صورة"}"
+                val base = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                fun key(k: Int) = (if (video) "v" else "i") + m.ids[k]
+                fun toggle(k: Int) {
+                    val kk = key(k)
+                    if (sel.containsKey(kk)) sel.remove(kk)
+                    else sel[kk] = XSel(kk, android.content.ContentUris.withAppendedId(base, m.ids[k]), null, m.names[k], m.sizes[k], "", if (video) "vid" else "img", "m" + m.mod[k])
+                    updSel()
+                }
+                val ad = object : android.widget.BaseAdapter() {
+                    override fun getCount() = m.ids.size
+                    override fun getItem(p: Int): Any = m.ids[p]
+                    override fun getItemId(p: Int) = m.ids[p]
+                    override fun getView(p: Int, cv: View?, parent: ViewGroup?): View {
+                        val cell = (cv as? android.widget.FrameLayout) ?: android.widget.FrameLayout(this@MainActivity).apply {
+                            val w = (grid.width - dp(12)) / 3
+                            layoutParams = android.widget.AbsListView.LayoutParams(MP, maxOf(dp(90), w))
+                            background = rounded(SURF2, 10)
+                            addView(android.widget.ImageView(this@MainActivity).apply { scaleType = android.widget.ImageView.ScaleType.CENTER_CROP; id = 1 }, android.widget.FrameLayout.LayoutParams(MP, MP))
+                            addView(TextView(this@MainActivity).apply { id = 2; textSize = 12f; gravity = Gravity.CENTER; typeface = Typeface.DEFAULT_BOLD },
+                                android.widget.FrameLayout.LayoutParams(dp(24), dp(24), Gravity.TOP or Gravity.START).apply { setMargins(dp(6), dp(6), dp(6), dp(6)) })
+                            addView(TextView(this@MainActivity).apply { id = 3; textSize = 11f; setTextColor(Color.WHITE); setPadding(dp(5), dp(1), dp(5), dp(1)); background = rounded(0xAA000000.toInt(), 6) },
+                                android.widget.FrameLayout.LayoutParams(WC, WC, Gravity.BOTTOM or Gravity.END).apply { setMargins(dp(6), dp(6), dp(6), dp(6)) })
+                        }
+                        val iv = cell.findViewById<android.widget.ImageView>(1)
+                        val ck = cell.findViewById<TextView>(2)
+                        val du = cell.findViewById<TextView>(3)
+                        val on = sel.containsKey(key(p))
+                        ck.text = if (on) "✓" else ""
+                        ck.setTextColor(0xFF1A1405.toInt())
+                        ck.background = GradientDrawable().apply { shape = GradientDrawable.OVAL; if (on) setColor(GOLD) else { setColor(0x33000000); setStroke(dp(2), Color.WHITE) } }
+                        du.visibility = if (video && m.dur[p] > 0) View.VISIBLE else View.GONE
+                        if (video) du.text = XP.fmtEta(m.dur[p] / 1000)
+                        val tk = key(p)
+                        iv.tag = tk
+                        val bm = thumbs.get(tk)
+                        if (bm != null) iv.setImageBitmap(bm) else {
+                            iv.setImageDrawable(null)
+                            val id = m.ids[p]
+                            loader.execute {
+                                if (iv.tag != tk) return@execute
+                                val b = thumb(id, video)
+                                if (b != null) thumbs.put(tk, b)
+                                runOnUiThread { if (iv.tag == tk && b != null) iv.setImageBitmap(b) }
+                            }
+                        }
+                        return cell
+                    }
+                }
+                grid.adapter = ad
+                grid.setOnItemClickListener { _, _, p, _ -> toggle(p); ad.notifyDataSetChanged() }
+                allB.setOnClickListener {
+                    val all = (0 until m.ids.size).all { sel.containsKey(key(it)) }
+                    if (all) for (k in 0 until m.ids.size) sel.remove(key(k)) else for (k in 0 until minOf(m.ids.size, XP.MAX_FILES - sel.size + (0 until m.ids.size).count { sel.containsKey(key(it)) })) if (!sel.containsKey(key(k))) toggle(k)
+                    updSel(); ad.notifyDataSetChanged()
+                }
+            }
+        }.start()
+    }
+
+    private fun queryMedia(video: Boolean): Media {
+        val uri = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val cols = if (video) arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE, MediaStore.Video.VideoColumns.DURATION, MediaStore.MediaColumns.DATE_MODIFIED)
+            else arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.DATE_MODIFIED)
+        val ids = ArrayList<Long>(); val names = ArrayList<String>(); val sizes = ArrayList<Long>(); val dur = ArrayList<Long>(); val mod = ArrayList<Long>()
+        try {
+            contentResolver.query(uri, cols, null, null, MediaStore.MediaColumns.DATE_MODIFIED + " DESC")?.use { q ->
+                while (q.moveToNext() && ids.size < 6000) {
+                    val sz = q.getLong(2); if (sz <= 0) continue
+                    ids.add(q.getLong(0)); names.add(XP.cleanName(q.getString(1) ?: "media")); sizes.add(sz)
+                    dur.add(if (video) q.getLong(3) else 0L); mod.add(q.getLong(if (video) 4 else 3))
+                }
+            }
+        } catch (e: Exception) {}
+        return Media(ids.toLongArray(), names.toTypedArray(), sizes.toLongArray(), dur.toLongArray(), mod.toLongArray())
+    }
+
+    private fun thumb(id: Long, video: Boolean): Bitmap? = try {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val u = android.content.ContentUris.withAppendedId(if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+            contentResolver.loadThumbnail(u, android.util.Size(dp(110), dp(110)), null)
+        } else {
+            val o = android.graphics.BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
+            @Suppress("DEPRECATION")
+            if (video) MediaStore.Video.Thumbnails.getThumbnail(contentResolver, id, MediaStore.Video.Thumbnails.MINI_KIND, o)
+            else MediaStore.Images.Thumbnails.getThumbnail(contentResolver, id, MediaStore.Images.Thumbnails.MINI_KIND, o)
+        }
+    } catch (e: Throwable) { null }
+
+    private class AppRow(val pkg: String, val label: String, val path: String, val size: Long, val split: Boolean, val ver: Long)
+
+    private fun appsTab(content: android.widget.FrameLayout) {
+        val wrap = LinearLayout(this); wrap.orientation = LinearLayout.VERTICAL
+        val cnt = tv("بيحمّل التطبيقات…", 12.5f, MUTED); wrap.addView(cnt)
+        val lv = android.widget.ListView(this); lv.divider = null; lv.layoutParams = lp(MP, 0, 1f)
+        wrap.addView(lv); content.addView(wrap)
+        Thread {
+            val pm = packageManager
+            val rows = ArrayList<AppRow>()
+            try {
+                for (ai in pm.getInstalledApplications(0)) {
+                    val sys = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0 && (ai.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+                    if (sys) continue
+                    val f = File(ai.sourceDir ?: continue)
+                    if (!f.canRead()) continue
+                    val split = !ai.splitSourceDirs.isNullOrEmpty()
+                    val ver = try { val pi = pm.getPackageInfo(ai.packageName, 0); if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else { @Suppress("DEPRECATION") pi.versionCode.toLong() } } catch (e: Exception) { 0L }
+                    rows.add(AppRow(ai.packageName, (try { pm.getApplicationLabel(ai).toString() } catch (e: Exception) { ai.packageName }).take(40), f.absolutePath, f.length(), split, ver))
+                }
+            } catch (e: Exception) {}
+            rows.sortBy { it.label.lowercase(Locale.ROOT) }
+            runOnUiThread {
+                if (page != 2 || pickTab != 2) return@runOnUiThread
+                cnt.text = "${rows.size} تطبيق • بيتبعت ملف الـ APK (التطبيقات المتقسّمة مينفعش تتبعت كملف واحد)"
+                val ad = object : android.widget.BaseAdapter() {
+                    override fun getCount() = rows.size
+                    override fun getItem(p: Int): Any = rows[p]
+                    override fun getItemId(p: Int) = p.toLong()
+                    override fun getView(p: Int, cv: View?, parent: ViewGroup?): View {
+                        val a = rows[p]
+                        val r = LinearLayout(this@MainActivity); r.orientation = LinearLayout.HORIZONTAL; r.gravity = Gravity.CENTER_VERTICAL
+                        r.setPadding(dp(6), dp(8), dp(6), dp(8))
+                        val ic = android.widget.ImageView(this@MainActivity); ic.layoutParams = lp(dp(40), dp(40)).apply { marginEnd = dp(10) }
+                        val tk = "app:" + a.pkg; ic.tag = tk
+                        thumbs.get(tk)?.let { ic.setImageBitmap(it) } ?: loader.execute {
+                            val b = try { val d = packageManager.getApplicationIcon(a.pkg); val bm = Bitmap.createBitmap(dp(40), dp(40), Bitmap.Config.ARGB_8888); val cv2 = Canvas(bm); d.setBounds(0, 0, bm.width, bm.height); d.draw(cv2); bm } catch (e: Throwable) { null }
+                            if (b != null) thumbs.put(tk, b)
+                            runOnUiThread { if (ic.tag == tk && b != null) ic.setImageBitmap(b) }
+                        }
+                        r.addView(ic)
+                        val col = LinearLayout(this@MainActivity); col.orientation = LinearLayout.VERTICAL; col.layoutParams = lp(0, WC, 1f)
+                        col.addView(tv(a.label, 14f, if (a.split) MUTED else Color.WHITE, true))
+                        col.addView(tv(if (a.split) "متقسّم (Split APK) — مينفعش يتبعت كملف واحد" else XP.fmtBytes(a.size), 12f, if (a.split) 0xFFFFB45A.toInt() else MUTED))
+                        r.addView(col)
+                        val on = sel.containsKey(tk)
+                        r.addView(TextView(this@MainActivity).apply {
+                            text = if (on) "✓" else ""; gravity = Gravity.CENTER; setTextColor(0xFF1A1405.toInt()); typeface = Typeface.DEFAULT_BOLD
+                            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; if (on) setColor(GOLD) else setStroke(dp(2), if (a.split) 0x44FFFFFF else MUTED) }
+                            layoutParams = lp(dp(24), dp(24))
+                        })
+                        return r
+                    }
+                }
+                lv.adapter = ad
+                lv.setOnItemClickListener { _, _, p, _ ->
+                    val a = rows[p]; val tk = "app:" + a.pkg
+                    if (a.split) { toast("«${a.label}» متقسّم لأكتر من ملف — مينفعش يتبعت كـ APK واحد"); return@setOnItemClickListener }
+                    if (sel.containsKey(tk)) sel.remove(tk)
+                    else sel[tk] = XSel(tk, null, File(a.path), XP.cleanName(a.label + (if (a.ver > 0) "_v${a.ver}" else "") + ".apk"), a.size, "", "app", "v" + a.ver)
+                    updSel(); ad.notifyDataSetChanged()
+                }
+            }
+        }.start()
+    }
+
+    private val DOC_MIMES = arrayOf("application/pdf", "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.ms-excel", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/vnd.ms-powerpoint",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation", "text/plain", "text/csv", "application/rtf")
+
+    private fun filesTab(content: android.widget.FrameLayout, docs: Boolean) {
+        val wrap = LinearLayout(this); wrap.orientation = LinearLayout.VERTICAL
+        if (docs) wrap.addView(btn("📄  اختار مستندات (PDF / Word / Excel…)", true) { systemPicker("*/*", DOC_MIMES) })
+        else {
+            wrap.addView(btn("📄  اختار ملفات من مدير الملفات", true) { systemPicker("*/*") })
+            wrap.addView(btn("📁  فولدر كامل (بفولدراته)") {
+                try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 79) } catch (e: Exception) { toast("الموبايل ده مش بيدعم اختيار فولدر") }
+            })
+        }
+        val lv = android.widget.ListView(this); lv.divider = null; lv.layoutParams = lp(MP, 0, 1f)
+        val label = tv("", 12.5f, MUTED); label.setPadding(0, dp(8), 0, dp(4)); wrap.addView(label)
+        wrap.addView(lv)
+        content.addView(wrap)
+        val tab = pickTab
+        // ملفات: اللي اتحدد من مدير الملفات/الفولدر — مستندات (أندرويد 12 وأقدم بإذن التخزين): كل المستندات اللي على الجهاز
+        Thread {
+            val rows = ArrayList<XSel>()
+            if (docs && Build.VERSION.SDK_INT < 33 && Perm.has(this, Manifest.permission.READ_EXTERNAL_STORAGE)) {
+                try {
+                    val u = MediaStore.Files.getContentUri("external")
+                    val where = MediaStore.MediaColumns.MIME_TYPE + " IN (" + DOC_MIMES.joinToString(",") { "?" } + ")"
+                    contentResolver.query(u, arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.DATE_MODIFIED), where, DOC_MIMES, MediaStore.MediaColumns.DATE_MODIFIED + " DESC")?.use { q ->
+                        while (q.moveToNext() && rows.size < 3000) {
+                            val sz = q.getLong(2); if (sz <= 0) continue
+                            val id = q.getLong(0)
+                            rows.add(XSel("d$id", android.content.ContentUris.withAppendedId(u, id), null, XP.cleanName(q.getString(1) ?: "doc"), sz, "", "doc", "m" + q.getLong(3)))
+                        }
+                    }
+                } catch (e: Exception) {}
+            }
+            runOnUiThread {
+                if (page != 2 || pickTab != tab) return@runOnUiThread
+                val picked = sel.values.filter { it.kind == "doc" || it.kind == "file" || it.r.isNotEmpty() }
+                val all = LinkedHashMap<String, XSel>(); for (s in picked) all[s.key] = s; for (s in rows) if (!all.containsKey(s.key)) all[s.key] = s
+                val list = all.values.toList()
+                label.text = when {
+                    list.isEmpty() && docs && Build.VERSION.SDK_INT < 33 && !Perm.has(this, Manifest.permission.READ_EXTERNAL_STORAGE) -> "اسمح بالتخزين علشان كل المستندات تظهر هنا، أو استخدم الزرار فوق"
+                    list.isEmpty() -> "اللي هتختاره هيظهر هنا"
+                    else -> "${list.size} ملف"
+                }
+                if (docs && Build.VERSION.SDK_INT in 23..32 && !Perm.has(this, Manifest.permission.READ_EXTERNAL_STORAGE)) wrap.addView(permBtn("اسمح بالتخزين (علشان المستندات تظهر)") { askMedia() }, 1)
+                val ad = object : android.widget.BaseAdapter() {
+                    override fun getCount() = list.size
+                    override fun getItem(p: Int): Any = list[p]
+                    override fun getItemId(p: Int) = p.toLong()
+                    override fun getView(p: Int, cv: View?, parent: ViewGroup?): View {
+                        val s = list[p]
+                        val r = LinearLayout(this@MainActivity); r.orientation = LinearLayout.HORIZONTAL; r.gravity = Gravity.CENTER_VERTICAL
+                        r.setPadding(dp(6), dp(8), dp(6), dp(8))
+                        r.addView(badge(s.n))
+                        val col = LinearLayout(this@MainActivity); col.orientation = LinearLayout.VERTICAL; col.layoutParams = lp(0, WC, 1f)
+                        col.addView(tv(s.n, 14f, Color.WHITE, true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE })
+                        col.addView(tv((if (s.r.isNotEmpty()) "📁 ${s.r} • " else "") + XP.fmtBytes(s.s), 12f, MUTED))
+                        r.addView(col)
+                        val on = sel.containsKey(s.key)
+                        r.addView(TextView(this@MainActivity).apply {
+                            text = if (on) "✓" else ""; gravity = Gravity.CENTER; setTextColor(0xFF1A1405.toInt()); typeface = Typeface.DEFAULT_BOLD
+                            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; if (on) setColor(GOLD) else setStroke(dp(2), MUTED) }
+                            layoutParams = lp(dp(24), dp(24))
+                        })
+                        return r
+                    }
+                }
+                lv.adapter = ad
+                lv.setOnItemClickListener { _, _, p, _ -> val s = list[p]; if (sel.containsKey(s.key)) sel.remove(s.key) else sel[s.key] = s; updSel(); ad.notifyDataSetChanged() }
+            }
+        }.start()
+    }
+
+    private fun uriInfo(u: Uri): Triple<String, Long, Long> {
+        var name = "file"; var size = -1L; var mod = 0L
+        try {
+            contentResolver.query(u, null, null, null, null)?.use { q ->
+                if (q.moveToFirst()) {
+                    val ni = q.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME); if (ni >= 0) name = q.getString(ni) ?: name
+                    val si = q.getColumnIndex(android.provider.OpenableColumns.SIZE); if (si >= 0 && !q.isNull(si)) size = q.getLong(si)
+                    val mi = q.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED); if (mi >= 0 && !q.isNull(mi)) mod = q.getLong(mi)
+                }
+            }
+        } catch (e: Exception) {}
+        return Triple(XP.cleanName(name), size, mod)
+    }
+
+    private fun addUris(uris: List<Uri>) {
+        Thread {
+            var bad = 0
+            val add = ArrayList<XSel>()
+            for (u in uris) {
+                try { contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) {}
+                val (n, s, m) = uriInfo(u)
+                if (s < 0) { bad++; continue }
+                add.add(XSel("u" + u.toString(), u, null, n, s, "", Xfer.kindOf(n).let { if (it == "img" || it == "vid") it else "doc" }, if (m > 0) "m$m" else "u" + XP.sha1(u.toString()).take(12)))
+            }
+            runOnUiThread {
+                for (x in add) if (sel.size < XP.MAX_FILES) sel[x.key] = x
+                if (bad > 0) toast("$bad ملف مقدرتش أعرف حجمه — اتشال")
+                if (page == 2) { if (pickTab < 3 && add.isNotEmpty()) pickTab = 3; showPick() }
+            }
+        }.start()
+    }
+
+    /** فولدر كامل: كل الملفات اللي جواه بفولدراتها (بالكتير 2000 ملف و8 مستويات) */
+    private fun addTree(tree: Uri) {
+        try { contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) {}
+        toast("بيقرا الفولدر…")
+        Thread {
+            val out = ArrayList<XSel>()
+            val rootId = android.provider.DocumentsContract.getTreeDocumentId(tree)
+            var rootName = "Folder"
+            try { contentResolver.query(android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, rootId), arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) rootName = it.getString(0) ?: rootName } } catch (e: Exception) {}
+            fun walk(docId: String, rel: String, depth: Int) {
+                if (depth > 7 || out.size >= XP.MAX_FILES) return
+                val ch = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId)
+                val kids = ArrayList<Pair<String, String>>()
+                try {
+                    contentResolver.query(ch, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME, android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE, android.provider.DocumentsContract.Document.COLUMN_SIZE, android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED), null, null, null)?.use { q ->
+                        while (q.moveToNext() && out.size < XP.MAX_FILES) {
+                            val id = q.getString(0) ?: continue; val nm = q.getString(1) ?: "file"; val mt = q.getString(2) ?: ""
+                            if (mt == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) { kids.add(Pair(id, nm)); continue }
+                            val sz = if (q.isNull(3)) -1L else q.getLong(3); if (sz < 0) continue
+                            val u = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, id)
+                            out.add(XSel("t" + u.toString(), u, null, XP.cleanName(nm), sz, rel, "file", "m" + q.getLong(4)))
+                        }
+                    }
+                } catch (e: Exception) {}
+                for ((id, nm) in kids) walk(id, XP.cleanRel("$rel/$nm") ?: rel, depth + 1)
+            }
+            walk(rootId, XP.cleanRel(rootName) ?: "Folder", 0)
+            runOnUiThread {
+                for (x in out) sel[x.key] = x
+                toast("«$rootName»: ${out.size} ملف" + (if (out.size >= XP.MAX_FILES) " (أقصى عدد)" else ""))
+                if (page == 2) { pickTab = 3; showPick() }
+            }
+        }.start()
+    }
+
+    // ---------------- الرادار: ابعت لمين؟ ----------------
+    private fun buildRadar() {
+        root.addView(topBar("ابعت لمين؟", { goPage(2) }, tv("${sel.size} ${if (sel.size == 1) "ملف" else "ملفات"} • ${XP.fmtBytes(selSum())}", 13f, MUTED, true)))
+        val rv = XRadar(this); rv.layoutParams = lp(MP, (resources.displayMetrics.widthPixels * 1.0).toInt().coerceAtMost(dp(460)))
+        rv.onPick = { p -> startSend(p) }
+        root.addView(rv); radarView = rv
+        val msg = tv("بيدوّر على الواي فاي… دوس على الجهاز علشان تبعتله", 13f, MUTED, center = true); root.addView(msg); radarMsg = msg
+        val listBox = LinearLayout(this); listBox.orientation = LinearLayout.VERTICAL; root.addView(listBox)
+        root.addView(btn("الجهاز مش ظاهر؟ اكتب رقمه على الشبكة") { ipDialog() })
+        root.addView(tv("الجهاز التاني لازم يكون فاتح A2R Link (أو برنامج A2R PC) وعلى نفس الواي فاي.", 12f, MUTED, center = true))
+        val upd = {
+            val now = System.currentTimeMillis()
+            val l = radarPeers.values.filter { now - it.second < 10_000 }.map { it.first }
+            if (rv.peers.map { it.id } != l.map { it.id }) {
+                rv.peers = l
+                listBox.removeAllViews()
+                for (p in l) listBox.addView(btn((if (p.kind == "pc") "💻 " else "📱 ") + p.name + "  (" + p.host + ")" + (if (p.kind != "pc" && p.xv < 2) " — نسخة قديمة" else "")) { startSend(p) })
+            }
+            msg.text = if (l.isEmpty()) "بيدوّر على الواي فاي…" else "دوس على الجهاز علشان تبعتله"
+        }
+        live.add(upd); upd()
+        radarLoop()
+    }
+
+    @Volatile private var radarOn = false
+    private fun radarLoop() {
+        if (radarOn) return
+        radarOn = true
+        Thread {
+            while (page == 3 && resumed) {
+                val l = Xfer.scan(1200)
+                val now = System.currentTimeMillis()
+                runOnUiThread { for (p in l) radarPeers[p.id] = Pair(p, now); runLive() }
+                try { Thread.sleep(1800) } catch (e: Exception) {}
+            }
+            radarOn = false
+        }.start()
+    }
+
+    private fun ipDialog() {
+        val box = dlgBox()
+        box.addView(tv("اكتب عنوان الجهاز التاني على الشبكة (بيظهر في شاشة «استقبال» عنده)، مثلاً 192.168.1.20", 13f, MUTED))
+        val e = EditText(this).apply { hint = "192.168.1.20"; setHintTextColor(0x80FFFFFF.toInt()); setTextColor(Color.WHITE); inputType = InputType.TYPE_CLASS_PHONE
+            background = rounded(SURF2, 14); setPadding(dp(12), dp(10), dp(12), dp(10)); textDirection = View.TEXT_DIRECTION_LTR }
+        box.addView(e)
+        android.app.AlertDialog.Builder(this).setTitle("رقم الجهاز").setView(box).setNegativeButton("إلغاء", null).setPositiveButton("دوّر") { _, _ ->
+            val ip = e.text.toString().trim()
+            Thread {
+                val p = Xfer.hello(ip)
+                runOnUiThread {
+                    if (p == null) toast("مفيش A2R بيرد على $ip — اتأكد من الرقم وإن التطبيق فاتح")
+                    else { radarPeers[p.id] = Pair(p, System.currentTimeMillis() + 3_600_000L); runLive() }
+                }
+            }.start()
+        }.show()
+    }
+
+    private fun srcOf(s: XSel): XSrc = if (s.file != null) FSrc(s.file, s.n, s.r, s.fp) else USrc(this, s.uri!!, s.n, s.r, s.s, s.fp)
+    private fun metaOf(s: XSel): JSONObject = JSONObject().put("n", s.n).put("r", s.r).put("s", s.s).put("fp", s.fp).put("k", s.kind).also { if (s.file != null) it.put("f", s.file.absolutePath) else it.put("u", s.uri.toString()) }
+
+    private fun startSend(p: XPeer) {
+        if (sel.isEmpty()) { goPage(2); return }
+        val list = sel.values.toList()
+        val meta = JSONObject().put("files", JSONArray().also { a -> list.forEach { a.put(metaOf(it)) } })
+        val j = Xfer.startJob(this, p, list.map { srcOf(it) }, meta)
+        sel.clear()
+        viewJob = j.id; viewIn = null
+        goPage(4)
+    }
+
+    /** «جرّب تاني» من السجل: طلب جديد لنفس الجهاز، والمستقبل بيكمّل من الأجزاء اللي وصلت */
+    private fun retry(g: String) {
+        val d = Xfer.retryData(g) ?: run { toast("البيانات بتاعة النقل ده مش موجودة — ابعته تاني من «إرسال»"); return }
+        val fs = d.optJSONArray("files") ?: JSONArray()
+        sel.clear()
+        var lost = 0
+        for (i in 0 until fs.length()) {
+            val f = fs.optJSONObject(i) ?: continue
+            val file = f.optString("f").ifEmpty { null }?.let { File(it) }
+            val uri = f.optString("u").ifEmpty { null }?.let { Uri.parse(it) }
+            val ok = if (file != null) file.canRead() else try { contentResolver.openInputStream(uri!!)?.close(); true } catch (e: Exception) { false }
+            if (!ok) { lost++; continue }
+            val k = "r$i" + (f.optString("f") + f.optString("u"))
+            sel[k] = XSel(k, uri, file, f.optString("n"), f.optLong("s"), f.optString("r"), f.optString("k", "doc"), f.optString("fp"))
+        }
+        if (lost > 0) toast("$lost ملف مبقاش ينفع يتقري (الإذن راح أو اتمسح) — اختاره تاني")
+        if (sel.isEmpty()) { goPage(2); return }
+        val peer = XPeer.of(d.optJSONObject("peer"))
+        if (peer == null) { goPage(3); return }
+        toast("بيدوّر على «${peer.name}»…")
+        Thread {
+            val found = Xfer.scan(1500).firstOrNull { it.id == peer.id } ?: Xfer.hello(peer.host)?.takeIf { it.id == peer.id }
+            runOnUiThread { if (found != null) startSend(found) else { toast("«${peer.name}» مش ظاهر دلوقتي — اختار الجهاز"); goPage(3) } }
+        }.start()
+    }
+
+    // ---------------- شاشة النقل وهو شغال (الطرفين) ----------------
+    private fun buildTransfer() {
+        val j = viewJob?.let { Xfer.job(it) }
+        val o = if (j == null) viewIn?.let { Xfer.recv.get(it) } else null
+        if (j == null && o == null) { page = 0; build(); return }
+        val out = j != null
+        val other = if (out) j!!.peer.name else o!!.from
+        root.addView(topBar(if (out) "بيبعت لـ «$other»" else "بيستقبل من «$other»", { goPage(0) }))
+        val ring = XRing(this); ring.layoutParams = lp(MP, dp(200)).apply { topMargin = dp(8) }
+        root.addView(ring)
+        val stat = tv("", 13.5f, GOLD, true, true); root.addView(stat)
+        val stats = LinearLayout(this); stats.orientation = LinearLayout.HORIZONTAL; stats.setPadding(0, dp(8), 0, dp(8))
+        fun col(lbl: String): TextView { val c = LinearLayout(this); c.orientation = LinearLayout.VERTICAL; c.layoutParams = lp(0, WC, 1f); val v = tv("", 17f, Color.WHITE, true, true); c.addView(v); c.addView(tv(lbl, 12f, MUTED, center = true)); stats.addView(c); return v }
+        val spV = col("السرعة"); val gotV = col("اتنقل"); val etaV = col("فاضل")
+        spV.setTextColor(GOLD)
+        root.addView(stats)
+        val names = if (out) j!!.src.map { it.n } else o!!.files.map { if (it.savedName.isNotEmpty()) it.savedName else it.n }
+        val sizes = if (out) j!!.src.map { it.s } else o!!.files.map { it.s }
+        val rels = if (out) j!!.src.map { it.r } else o!!.files.map { it.r }
+        val rowsV = ArrayList<Triple<Int, XBar, TextView>>()
+        val shown = minOf(names.size, 60)
+        for (k in 0 until shown) {
+            val r = LinearLayout(this); r.orientation = LinearLayout.HORIZONTAL; r.gravity = Gravity.CENTER_VERTICAL
+            r.background = rounded(SURF, 14, 1, 0x1FFFFFFF); r.setPadding(dp(10), dp(8), dp(10), dp(8)); r.layoutParams = lp(MP, WC).apply { topMargin = dp(6) }
+            r.addView(badge(names[k]))
+            val c = LinearLayout(this); c.orientation = LinearLayout.VERTICAL; c.layoutParams = lp(0, WC, 1f)
+            val h = LinearLayout(this); h.orientation = LinearLayout.HORIZONTAL
+            val nt = tv((if (rels[k].isNotEmpty()) rels[k] + "/" else "") + names[k], 13.5f, Color.WHITE, true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE; layoutParams = lp(0, WC, 1f) }
+            val st = tv("", 12f, MUTED)
+            h.addView(nt); h.addView(st); c.addView(h)
+            val bar = XBar(this); bar.layoutParams = lp(MP, dp(6)).apply { topMargin = dp(6) }; c.addView(bar)
+            r.addView(c); root.addView(r)
+            rowsV.add(Triple(k, bar, st))
+        }
+        if (names.size > shown) root.addView(tv("+ ${names.size - shown} كمان", 12.5f, MUTED, center = true))
+        val btns = LinearLayout(this); btns.orientation = LinearLayout.HORIZONTAL; btns.layoutParams = lp(MP, WC).apply { topMargin = dp(10) }
+        val cancelB = Button(this).apply {
+            text = "إلغاء"; isAllCaps = false; textSize = 15f; typeface = Typeface.DEFAULT_BOLD; setTextColor(BAD)
+            background = rounded(0x00000000, 14, 1, BAD); layoutParams = lp(0, WC, 1f).apply { marginEnd = dp(4) }
+            setOnClickListener {
+                android.app.AlertDialog.Builder(this@MainActivity).setMessage("توقف النقل؟ " + (if (out) "الجهاز التاني هيعرف إنك لغيت." else "«$other» هيعرف إنك لغيت، واللي وصل كامل هيفضل محفوظ."))
+                    .setPositiveButton("وقّف") { _, _ -> if (out) j!!.cancel() else Xfer.recv.cancel(o!!.id, "me"); Xfer.kick() }.setNegativeButton("كمّل", null).show()
+            }
+        }
+        val bgB = btn("خليها في الخلفية") { goPage(0) }; bgB.layoutParams = lp(0, WC, 1f).apply { marginStart = dp(4) }
+        btns.addView(cancelB); btns.addView(bgB); root.addView(btns)
+        val endBox = LinearLayout(this); endBox.orientation = LinearLayout.VERTICAL; root.addView(endBox)
+        var endShown = false
+        val upd = {
+            val st = if (out) j!!.state else o!!.state
+            val got = if (out) j!!.got() else o!!.got(); val total = if (out) j!!.total else o!!.total
+            val sp = if (out) j!!.speed else o!!.speed; val eta = if (out) j!!.etaSec() else o!!.etaSec()
+            val dn = if (out) j!!.doneCount() else o!!.doneCount()
+            val pct = if (total > 0) (got * 100 / total).toInt() else if (st == "done") 100 else 0
+            ring.spin = out && (st == "waiting" || st == "offering")
+            ring.frac = if (total > 0) got.toFloat() / total else if (st == "done") 1f else 0f
+            ring.big = if (ring.spin) "…" else "$pct%"
+            ring.small = "$dn من ${names.size}"
+            ring.color = when (st) { "done" -> OK; "failed", "cancelled", "rejected", "expired" -> BAD; else -> GOLD }
+            ring.invalidate()
+            spV.text = XP.fmtSpeed(if (st == "sending" || st == "accepted") sp else 0.0)
+            gotV.text = XP.fmtBytes(got) + " / " + XP.fmtBytes(total)
+            etaV.text = if (st == "sending" || st == "accepted") XP.fmtEta(eta) else "--:--"
+            stat.text = when {
+                out && st == "offering" -> "بيبعت الطلب…"
+                out && st == "waiting" && j!!.v1 -> "جهاز بنسخة قديمة: كل ملف بيتسأل عليه لوحده"
+                out && st == "waiting" && j!!.pos > 0 -> "في الطابور عند «$other» — قبلك ${j.pos}"
+                out && st == "waiting" -> "مستني «$other» يقبل" + (if (j!!.left > 0) " — " + XP.fmtEta(j.left / 1000) else "")
+                st == "done" -> "خلص ✓"
+                st == "partial" -> "اتبعت جزء — شوف الملفات تحت"
+                st == "rejected" -> "«$other» رفض"
+                st == "expired" -> "«$other» مردّش"
+                st == "cancelled" -> if ((out && j!!.why == "receiver") || (!out && o!!.why == "sender")) "«$other» لغى النقل" else "اتلغى"
+                st == "failed" -> "النقل اتقطع" + (if (out && j!!.err == "no_storage_perm") " — الجهاز التاني محتاج إذن حفظ الملفات" else if (out && j!!.err == "no_source") " — الملف مبقاش ينفع يتقري" else "")
+                else -> ""
+            }
+            for ((k, bar, tvS) in rowsV) {
+                val have = if (out) j!!.sent[k] else o!!.files[k].let { if (it.done) it.s else it.have }
+                val ok = if (out) j!!.fileOk[k] else o!!.files[k].done
+                val sz = sizes[k]
+                bar.frac = if (sz > 0) have.toFloat() / sz else if (ok) 1f else 0f
+                bar.color = if (ok) OK else GOLD
+                val e = if (out) j!!.fileErr[k] else null
+                tvS.text = when {
+                    ok -> if (out) "اتبعت ✓" else "وصل ✓"
+                    e == "rejected" -> "اترفض"; e == "empty" -> "فاضي"; e == "busy" -> "مشغول"
+                    have > 0 -> XP.fmtBytes(have) + " / " + XP.fmtBytes(sz)
+                    else -> "مستني"
+                }
+                tvS.setTextColor(if (ok) OK else if (have > 0) GOLD else MUTED)
+            }
+            val ended = if (out) !j!!.active() else o!!.ended()
+            if (ended && !endShown) {
+                endShown = true
+                btns.visibility = View.GONE
+                endBox.addView(btn("تمام", true) { goPage(0) })
+                if (!out || st == "done") endBox.addView(btn("📁  افتح فولدر المستلمة") { openRecvFolder() })
+                if (out && st != "done" && st != "rejected") endBox.addView(btn("↻  جرّب تاني (هيكمّل من مكانه)") { retry(j!!.id) })
+                endBox.addView(btn("🕘  السجل") { goPage(6) })
+            }
+        }
+        live.add(upd); upd()
+    }
+
+    // ---------------- الاستقبال: طلب كامل الشاشة أو «جاهز» ----------------
+    private fun buildReceive() {
+        val a = Xfer.recv.asking()
+        if (a != null) { askCard(a); return }
+        root.addView(topBar("استقبال", { goPage(0) }))
+        val ring = XRing(this); ring.layoutParams = lp(MP, dp(220)).apply { topMargin = dp(10) }
+        ring.spin = true; ring.big = "⬇"; ring.small = "جاهز للاستقبال"; ring.color = OK
+        root.addView(ring)
+        root.addView(tv("الأجهزة التانية بتشوفك باسم", 13f, MUTED, center = true))
+        root.addView(tv(Cfg.name, 22f, GOLD, true, true))
+        val ips = Server.localIps()
+        root.addView(tv(if (ips.isEmpty()) "الجهاز مش متوصل بالواي فاي" else "رقمك على الشبكة: " + ips.joinToString("  •  "), 13f, if (ips.isEmpty()) BAD else Color.WHITE, center = true))
+        root.addView(tv("سيب الشاشة دي مفتوحة لو حابب، أو اقفلها — A2R Link بيستقبل في الخلفية وبيسألك قبل أي ملف.", 12.5f, MUTED, center = true))
+        val list = Xfer.recv.snapshot().filter { !it.ended() }
+        if (list.isNotEmpty()) root.addView(tv("دلوقتي", 14f, Color.WHITE, true).apply { setPadding(0, dp(10), 0, 0) })
+        for (o in list) {
+            if (o.state == "queued") root.addView(tv("⏳ «${o.from}» مستني دوره — ${Xfer.offerLine(o)}", 13f, MUTED))
+            else root.addView(miniRow("⬇ من «${o.from}»", { o.got() to o.total }, { o.state }) { viewIn = o.id; viewJob = null; goPage(4) })
+        }
+        if (Build.VERSION.SDK_INT in 23..28 && !Perm.has(this, Manifest.permission.WRITE_EXTERNAL_STORAGE))
+            root.addView(permBtn("اسمح بحفظ الملفات المستلمة") { requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 9) })
+        root.addView(btn("📁  افتح فولدر المستلمة") { openRecvFolder() })
+        root.addView(btn("🕘  السجل") { goPage(6) })
+    }
+
+    private fun askCard(a: XIn) {
+        if (a.id != lastAsk) { lastAsk = a.id; trustBox = false }
+        val c = LinearLayout(this); c.orientation = LinearLayout.VERTICAL; c.gravity = Gravity.CENTER_HORIZONTAL
+        c.background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xFF2A2412.toInt(), BG)).apply { cornerRadius = dp(22).toFloat() }
+        c.setPadding(dp(16), dp(18), dp(16), dp(16))
+        c.addView(tv("طلب نقل ملفات", 15f, MUTED, true, true))
+        c.addView(TextView(this).apply {
+            text = a.from.trim().take(1).uppercase(Locale.ROOT); textSize = 34f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; setTextColor(0xFF1A1405.toInt())
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xFFF5D27A.toInt()); setStroke(dp(4), GOLD) }
+            layoutParams = LinearLayout.LayoutParams(dp(96), dp(96)).apply { topMargin = dp(14); bottomMargin = dp(10) }
+        })
+        c.addView(tv(a.from, 24f, Color.WHITE, true, true))
+        c.addView(tv(a.ip + " • عايز يبعتلك" + (if (a.v1) " (نسخة قديمة)" else ""), 13f, MUTED, center = true))
+        c.addView(tv(Xfer.offerLine(a), 26f, GOLD, true, true).apply { setPadding(0, dp(12), 0, dp(10)) })
+        val fl = LinearLayout(this); fl.orientation = LinearLayout.VERTICAL; fl.background = rounded(SURF, 16, 1, 0x22FFFFFF); fl.setPadding(dp(12), dp(8), dp(12), dp(8))
+        fl.layoutParams = lp(MP, WC)
+        for (f in a.files.take(4)) {
+            val r = LinearLayout(this); r.orientation = LinearLayout.HORIZONTAL; r.gravity = Gravity.CENTER_VERTICAL; r.setPadding(0, dp(4), 0, dp(4))
+            r.addView(badge(f.n))
+            r.addView(tv((if (f.r.isNotEmpty()) f.r + "/" else "") + f.n, 13.5f, Color.WHITE).apply { layoutParams = lp(0, WC, 1f); maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE })
+            r.addView(tv(XP.fmtBytes(f.s), 12.5f, MUTED))
+            fl.addView(r)
+        }
+        if (a.files.size > 4) fl.addView(tv("+ ${a.files.size - 4} كمان", 12.5f, MUTED, center = true))
+        val dirs = a.files.map { it.r.substringBefore('/') }.filter { it.isNotEmpty() }.distinct()
+        if (dirs.isNotEmpty()) fl.addView(tv("📁 هيتحفظ في Download/A2R/" + dirs.take(2).joinToString("، "), 12.5f, MUTED))
+        c.addView(fl)
+        if (a.fid.isNotEmpty() && !a.v1) {
+            val cb = android.widget.CheckBox(this).apply {
+                text = "اقبل دايمًا من الجهاز ده (من غير ما يسأل)"; setTextColor(Color.WHITE); textSize = 13.5f; isChecked = trustBox
+                buttonTintList = android.content.res.ColorStateList.valueOf(GOLD)
+                setOnCheckedChangeListener { _, b -> trustBox = b }
+                layoutParams = lp(MP, WC).apply { topMargin = dp(8) }
+            }
+            c.addView(cb)
+            c.addView(tv("مربوطة بالجهاز نفسه (رقمه الثابت + سر بيتعمل دلوقتي) — مش بالاسم. تقدر تلغيها من الإعدادات 🔒.", 11.5f, MUTED))
+        }
+        val row = LinearLayout(this); row.orientation = LinearLayout.HORIZONTAL; row.layoutParams = lp(MP, dp(62)).apply { topMargin = dp(12) }
+        val rej = Button(this).apply {
+            text = "رفض"; isAllCaps = false; textSize = 18f; typeface = Typeface.DEFAULT_BOLD; setTextColor(BAD)
+            background = rounded(0xFF15181E.toInt(), 16, 2, BAD); layoutParams = lp(0, MP, 1f).apply { marginEnd = dp(5) }
+            setOnClickListener { Xfer.recv.decide(a.id, false); Xfer.kick(); goPage(0) }
+        }
+        val acc = sendBtn("قبول") {
+            Xfer.init(this@MainActivity)
+            if (Build.VERSION.SDK_INT in 23..28 && !Perm.has(this@MainActivity, Manifest.permission.WRITE_EXTERNAL_STORAGE)) {
+                requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 9); toast("اسمح بحفظ الملفات الأول وبعدين اقبل"); return@sendBtn
+            }
+            Xfer.recv.decide(a.id, true, trustBox); Xfer.kick()
+            viewIn = a.id; viewJob = null; goPage(4)
+        }
+        acc.layoutParams = lp(0, MP, 1f).apply { marginStart = dp(5) }
+        row.addView(rej); row.addView(acc); c.addView(row)
+        val cd = tv("", 12.5f, MUTED, center = true); cd.setPadding(0, dp(8), 0, 0); c.addView(cd)
+        val q = Xfer.recv.queuedCount()
+        if (q > 0) c.addView(tv("وفيه $q طلب تاني مستني بعده", 12.5f, GOLD, center = true))
+        root.addView(c)
+        val upd = { cd.text = "بيترفض لوحده بعد " + XP.fmtEta(maxOf(0L, a.deadline() - System.currentTimeMillis()) / 1000) + " لو مردتش" }
+        live.add(upd); upd()
+    }
+
+    // ---------------- السجل ----------------
+    private class HGroup(val key: String, val items: List<JSONObject>) {
+        val first get() = items[0]
+        val t get() = items.maxOf { it.optLong("t") }
+        val d get() = first.optString("d")
+        val st get() = if (items.any { it.optString("st", "ok") != "ok" }) items.first { it.optString("st", "ok") != "ok" }.optString("st") else "ok"
+        val size get() = items.fold(0L) { a, x -> a + x.optLong("s") }
+        val count get() = items.fold(0) { a, x -> a + maxOf(1, x.optInt("c", 1)) }
+        val okCount get() = items.count { it.optString("st", "ok") == "ok" }
+    }
+    private val HF = arrayOf("الكل", "وصلني", "بعته", "صور", "فيديو", "تطبيقات", "ملفات")
+
+    private fun histGroups(f: Int): List<HGroup> {
+        val a = Xfer.history()
+        val map = LinkedHashMap<String, ArrayList<JSONObject>>()
+        for (i in a.length() - 1 downTo 0) {
+            val o = a.optJSONObject(i) ?: continue
+            val k = Xfer.kindOf(o.optString("n"))
+            val pass = when (f) { 1 -> o.optString("d") == "in"; 2 -> o.optString("d") == "out"; 3 -> k == "img"; 4 -> k == "vid"; 5 -> k == "app"; 6 -> k == "doc" || k == "aud"; else -> true }
+            if (!pass) continue
+            val g = o.optString("g").ifEmpty { "t" + o.optLong("t") + o.optString("n") }
+            map.getOrPut(o.optString("d") + g) { ArrayList() }.add(o)
+        }
+        return map.map { HGroup(it.key, it.value) }.sortedByDescending { it.t }
+    }
+
+    private fun dayLabel(t: Long): String {
+        val d0 = Pure.dayStart(System.currentTimeMillis())
+        return when { t >= d0 -> "النهارده"; t >= d0 - DAY_MS -> "امبارح"; else -> android.text.format.DateFormat.format("EEEE dd/MM", t).toString() }
+    }
+
+    private fun histRow(g: HGroup): LinearLayout {
+        val o = g.first
+        val r = LinearLayout(this); r.orientation = LinearLayout.HORIZONTAL; r.gravity = Gravity.CENTER_VERTICAL
+        r.background = rounded(SURF, 14, 1, 0x1FFFFFFF); r.setPadding(dp(10), dp(8), dp(4), dp(8)); r.layoutParams = lp(MP, WC).apply { topMargin = dp(6) }
+        val failed = g.st != "ok"
+        val many = g.count > 1
+        r.addView(if (failed) TextView(this).apply { text = "!"; textSize = 18f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.WHITE); gravity = Gravity.CENTER; background = rounded(0xFFC94A4A.toInt(), 12); layoutParams = lp(dp(44), dp(44)).apply { marginEnd = dp(10) } }
+            else badge(o.optString("n"), cnt = g.count))
+        val c = LinearLayout(this); c.orientation = LinearLayout.VERTICAL; c.layoutParams = lp(0, WC, 1f)
+        val who = (if (g.d == "in") "من " else "لـ ") + o.optString("o")
+        val title = if (many) { val k = g.items.map { Xfer.kindOf(it.optString("n")) }.distinct(); "${g.count} " + (if (k == listOf("img")) "صورة" else if (k == listOf("vid")) "فيديو" else "ملف") + " $who" } else o.optString("n") + " " + who
+        c.addView(tv(title, 14f, Color.WHITE, true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE })
+        val stT = when (g.st) { "cancel" -> "اتلغى"; "fail" -> "النقل اتقطع — جرّب تاني"; "rej" -> "اترفض / مردّش"; else -> "" }
+        c.addView(tv((if (g.d == "in") "⬇ " else "⬆ ") + XP.fmtBytes(g.size) + " • " + android.text.format.DateFormat.format("HH:mm", g.t) + (if (stT.isNotEmpty()) " — $stT" else ""), 12f, if (failed) 0xFFFF9A9A.toInt() else MUTED))
+        r.addView(c)
+        r.addView(TextView(this).apply { text = "⋮"; textSize = 22f; setTextColor(MUTED); gravity = Gravity.CENTER; layoutParams = lp(dp(40), dp(44)); setOnClickListener { v -> histMenu(v, g) } })
+        r.setOnClickListener {
+            if (failed && g.d == "out") retry(g.items.first().optString("g"))
+            else if (!many) { if (o.optString("u").isNotEmpty()) openFile(o.optString("u"), o.optString("n")) else toast("الملف ده اتبعت — مش محفوظ هنا") }
+            else groupDialog(g)
+        }
+        return r
+    }
+
+    private fun groupDialog(g: HGroup) {
+        val items = g.items.filter { it.optString("st", "ok") == "ok" }
+        android.app.AlertDialog.Builder(this).setTitle("${items.size} ملف")
+            .setItems(items.map { (if (it.optString("r").isNotEmpty()) it.optString("r") + "/" else "") + it.optString("n") + "  (" + XP.fmtBytes(it.optLong("s")) + ")" }.toTypedArray()) { _, w ->
+                val it = items[w]; if (it.optString("u").isNotEmpty()) openFile(it.optString("u"), it.optString("n"))
+            }.setNegativeButton("قفل", null).show()
+    }
+
+    private fun histMenu(anchor: View, g: HGroup) {
+        val pm = android.widget.PopupMenu(this, anchor)
+        val withUri = g.items.filter { it.optString("u").isNotEmpty() }
+        if (withUri.isNotEmpty()) { pm.menu.add(0, 1, 0, if (withUri.size == 1) "فتح" else "الملفات"); pm.menu.add(0, 2, 0, "مشاركة") }
+        if (g.st != "ok" && g.d == "out" && Xfer.retryData(g.items.first().optString("g")) != null) pm.menu.add(0, 3, 0, "جرّب تاني")
+        pm.menu.add(0, 4, 0, "امسح من السجل")
+        if (withUri.isNotEmpty() && g.d == "in") pm.menu.add(0, 5, 0, "امسح الملف" + (if (withUri.size > 1) "ات" else "") + " من الجهاز")
+        pm.menu.add(0, 6, 0, "افتح الفولدر")
+        pm.setOnMenuItemClickListener { mi ->
+            when (mi.itemId) {
+                1 -> if (withUri.size == 1) openFile(withUri[0].optString("u"), withUri[0].optString("n")) else groupDialog(g)
+                2 -> shareUris(withUri)
+                3 -> retry(g.items.first().optString("g"))
+                4 -> { val set = g.items.map { it.optLong("t").toString() + it.optString("n") }.toSet(); Xfer.removeLog { set.contains(it.optLong("t").toString() + it.optString("n")) }; build() }
+                5 -> android.app.AlertDialog.Builder(this).setMessage("تمسح ${withUri.size} ملف من Download/A2R؟ المسح نهائي.").setPositiveButton("امسح") { _, _ ->
+                        var n = 0
+                        for (it in withUri) try { val u = Uri.parse(it.optString("u")); if (u.scheme == "file") { if (File(u.path ?: "").delete()) n++ } else if (contentResolver.delete(u, null, null) > 0) n++ } catch (e: Exception) {}
+                        val set = g.items.map { it.optLong("t").toString() + it.optString("n") }.toSet(); Xfer.removeLog { set.contains(it.optLong("t").toString() + it.optString("n")) }
+                        toast("اتمسح $n"); build()
+                    }.setNegativeButton("لا", null).show()
+                6 -> openRecvFolder()
+            }
+            true
+        }
+        pm.show()
+    }
+
+    private fun shareUris(items: List<JSONObject>) {
+        val uris = ArrayList(items.map { Uri.parse(it.optString("u")) })
+        val i = if (uris.size == 1) Intent(Intent.ACTION_SEND).apply { type = Xfer.mimeOf(items[0].optString("n")); putExtra(Intent.EXTRA_STREAM, uris[0]) }
+            else Intent(Intent.ACTION_SEND_MULTIPLE).apply { type = "*/*"; putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris) }
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try { startActivity(Intent.createChooser(i, "شارك بـ…")) } catch (e: Exception) { toast("مفيش تطبيق للمشاركة") }
+    }
+
+    private fun buildHistory() {
+        val fb = tv("📁 المستلمة", 13f, GOLD, true); fb.setPadding(dp(8), dp(6), dp(8), dp(6)); fb.setOnClickListener { openRecvFolder() }
+        root.addView(topBar("السجل", { goPage(0) }, fb))
+        val chips = LinearLayout(this); chips.orientation = LinearLayout.HORIZONTAL
+        for ((k, t) in HF.withIndex()) chips.addView(chip(t, k == histFilter) { histFilter = k; build() })
+        val hs = android.widget.HorizontalScrollView(this); hs.isHorizontalScrollBarEnabled = false; hs.addView(chips); hs.setPadding(0, dp(6), 0, dp(4))
+        root.addView(hs)
+        val gs = histGroups(histFilter)
+        if (gs.isEmpty()) root.addView(tv("مفيش حاجة هنا لسه", 14f, MUTED, center = true).apply { setPadding(0, dp(30), 0, 0) })
+        var lastDay = ""
+        for (g in gs.take(150)) {
+            val dl = dayLabel(g.t)
+            if (dl != lastDay) { lastDay = dl; root.addView(tv(dl, 13.5f, MUTED, true).apply { setPadding(0, dp(12), 0, dp(2)) }) }
+            root.addView(histRow(g))
+        }
+        root.addView(tv("⋮ = فتح • مشاركة • امسح • افتح الفولدر — السجل بيحتفظ بآخر ${Xfer.LOG_MAX} ملف", 12f, MUTED, center = true).apply { setPadding(0, dp(10), 0, 0) })
+    }
+
+    private fun openRecvFolder() {
+        val tries = ArrayList<Intent>()
+        if (Build.VERSION.SDK_INT >= 26) {
+            val u = Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload%2FA2R")
+            tries.add(Intent(Intent.ACTION_VIEW).apply { setDataAndType(u, "vnd.android.document/directory"); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) })
+            tries.add(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply { putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, u) })
+        }
+        tries.add(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS))
+        for (i in tries) { try { if (i.action == Intent.ACTION_OPEN_DOCUMENT_TREE) startActivityForResult(i, 80) else startActivity(i); return } catch (e: Exception) {} }
+        toast("الملفات في Download/A2R — افتحها من مدير الملفات")
+    }
+
+    // ---------------- الإعدادات: الأجهزة اللي بتقبل منها على طول ----------------
+    private fun trustedCard() {
+        val tc = card()
+        tc.addView(tv("الأجهزة اللي بتقبل منها على طول", 15f, Color.WHITE, true))
+        val t = Xfer.trusted()
+        if (t.length() == 0) tc.addView(tv("مفيش. لما يوصلك طلب ملفات علّم «اقبل دايمًا من الجهاز ده» علشان الجهاز ده يبعت من غير ما يسأل.", 12.5f, MUTED))
+        for (k in t.keys().asSequence().toList()) {
+            val e = t.optJSONObject(k) ?: continue
+            val r = LinearLayout(this); r.orientation = LinearLayout.HORIZONTAL; r.gravity = Gravity.CENTER_VERTICAL; r.setPadding(0, dp(6), 0, dp(6))
+            r.addView(tv("✓ " + e.optString("n", "جهاز") + "\n" + "من " + android.text.format.DateFormat.format("dd/MM/yyyy", e.optLong("at")), 13.5f, OK).apply { layoutParams = lp(0, WC, 1f) })
+            val b = btn("شيل") { Prot.touch(); Xfer.revoke(k); toast("اتشال — هيسأل تاني"); build() }
+            b.layoutParams = lp(WC, WC)
+            r.addView(b); tc.addView(r)
+        }
+        tc.addView(tv("الثقة مربوطة برقم الجهاز الثابت + سر اتعمل وقت أول قبول — لو حد سمّى جهازه بنفس الاسم أو أخد نفس الـ IP هيتسأل عادي.", 12f, MUTED))
+        root.addView(tc)
+    }
+
+    // ---------------- نتايج الاختيار ----------------
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != 77 || resultCode != RESULT_OK || data == null) return
+        if (resultCode != RESULT_OK || data == null) return
+        if (requestCode == 79) { data.data?.let { addTree(it) }; return }
+        if (requestCode != 77) return
         val uris = ArrayList<Uri>()
         val cd = data.clipData
         if (cd != null) for (k in 0 until cd.itemCount) cd.getItemAt(k)?.uri?.let { if (it !in uris) uris.add(it) }
         data.data?.let { if (it !in uris) uris.add(it) }
-        if (uris.isNotEmpty()) chooseTarget(uris)
-    }
-
-    private fun chooseTarget(uris: List<Uri>) {
-        toast("بدوّر على أجهزة A2R على الواي فاي…")
-        Thread {
-            val devs = Xfer.scan()
-            runOnUiThread {
-                if (devs.isEmpty()) { toast("ملقتش أجهزة A2R شغالة — افتح A2R على الجهاز التاني واتأكد إنكم على نفس الواي فاي"); return@runOnUiThread }
-                android.app.AlertDialog.Builder(this).setTitle("ابعت لمين؟")
-                    .setItems(devs.map { it.name + "  (" + it.host + ")" }.toTypedArray()) { _, w -> sendTo(devs[w], uris) }
-                    .setNegativeButton("إلغاء", null).show()
-            }
-        }.start()
-    }
-
-    // كل ملف بيوصل للجهاز التاني كطلب لوحده (قبول/رفض)، واحد ورا التاني
-    private fun sendTo(peer: Xfer.Peer, uris: List<Uri>) {
-        val dlg = android.app.AlertDialog.Builder(this).setTitle("بيبعت لـ «${peer.name}»").setMessage("…").setCancelable(false).show()
-        Thread {
-            val res = ArrayList<String>()
-            for ((k, uri) in uris.withIndex()) {
-                val pre = if (uris.size > 1) "(${k + 1}/${uris.size}) " else ""
-                res.add(Xfer.send(this, peer, uri) { s -> runOnUiThread { try { dlg.setMessage(pre + s) } catch (e: Exception) {} } })
-            }
-            val r = if (res.size == 1) res[0] else res.joinToString("\n")
-            runOnUiThread { try { dlg.dismiss() } catch (e: Exception) {}; toast(if (res.size == 1) r else "خلص — ${res.count { it.startsWith("اتبعت") }} من ${res.size} اتبعتوا"); Xfer.lastStatus = r; build() }
-        }.start()
+        if (uris.isEmpty()) return
+        if (page != 2) { sel.clear(); page = 2; showPick() }
+        addUris(uris)
     }
 
     // 1.5.3: فتح الملف المستلم بأي تطبيق يختاره (قايمة النظام)، مش تطبيق واحد متثبت
