@@ -208,6 +208,8 @@ jobs:
               <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+              <!-- نقل الملفات في الخلفية (خدمة dataSync) — لازم من أندرويد 14 -->
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
               <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"/>
               <!-- علشان يعرف أسماء التطبيقات على Android 11 وأحدث (من غيرها بيظهر رقم بدل الاسم) -->
@@ -249,6 +251,12 @@ jobs:
                       android:foregroundServiceType="specialUse">
                       <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                           android:value="Local home-network server that answers the owner's A2R Home app with this device's data usage"/>
+                  </service>
+                  <!-- نقل الملفات: خدمة dataSync بتشتغل مع النقل بس وتقف لما يخلص (الخروج من التطبيق مبيوقّفوش) -->
+                  <service
+                      android:name=".XferService"
+                      android:exported="false"
+                      android:foregroundServiceType="dataSync">
                   </service>
                   <service
                       android:name=".SiteService"
@@ -312,7 +320,7 @@ jobs:
           fi
           test -f "$G/app.jar"
           # 4) class -> dex (R8 بيصغّر الحجم ويشيل اللي مش مستخدم)
-          printf '%s\n' '-keep class com.a2r.link.MainActivity { <init>(); }' '-keep class com.a2r.link.LinkService { <init>(); }' '-keep class com.a2r.link.SiteService { <init>(); }' '-keep class com.a2r.link.BootReceiver { <init>(); }' '-keep class com.a2r.link.AdminReceiver { <init>(); }' '-keep class com.a2r.link.UpdFiles { <init>(); }' '-dontobfuscate' '-keepattributes SourceFile,LineNumberTable' '-dontwarn **' > "$G/rules.pro"
+          printf '%s\n' '-keep class com.a2r.link.MainActivity { <init>(); }' '-keep class com.a2r.link.LinkService { <init>(); }' '-keep class com.a2r.link.XferService { <init>(); }' '-keep class com.a2r.link.SiteService { <init>(); }' '-keep class com.a2r.link.BootReceiver { <init>(); }' '-keep class com.a2r.link.AdminReceiver { <init>(); }' '-keep class com.a2r.link.UpdFiles { <init>(); }' '-dontobfuscate' '-keepattributes SourceFile,LineNumberTable' '-dontwarn **' > "$G/rules.pro"
           java -cp "$BT/lib/d8.jar" com.android.tools.r8.R8 --release --min-api 21 --lib "$ANDROID_JAR" --pg-conf "$G/rules.pro" \
             --output "$G/dex" "$G/app.jar" "$KOTLINC_HOME/lib/kotlin-stdlib.jar"
           # 5) الموارد + الأيقونة
@@ -340,7 +348,8 @@ jobs:
           echo "$B" | grep -qiE "^(min)?sdkVersion:'21'" || { echo "::error::minSdk مش 21"; exit 1; }
           echo "$B" | grep -qi "BIND_VPN_SERVICE" && { echo "::error::VPN موجود!"; exit 1; } || true
           "$BT/aapt2" dump xmltree A2R-Link.apk --file AndroidManifest.xml | grep -q "AdminReceiver" || { echo "::error::AdminReceiver مش في المانيفست"; exit 1; }
-          PERMS=$(echo "$B" | grep -E "^uses-permission" | grep -vE "'android.permission.(INTERNET|ACCESS_NETWORK_STATE|ACCESS_WIFI_STATE|CHANGE_WIFI_MULTICAST_STATE|RECEIVE_BOOT_COMPLETED|FOREGROUND_SERVICE|FOREGROUND_SERVICE_SPECIAL_USE|POST_NOTIFICATIONS|PACKAGE_USAGE_STATS|QUERY_ALL_PACKAGES|READ_PHONE_STATE|WRITE_EXTERNAL_STORAGE|READ_EXTERNAL_STORAGE|REQUEST_INSTALL_PACKAGES|READ_MEDIA_IMAGES|READ_MEDIA_VIDEO|READ_MEDIA_VISUAL_USER_SELECTED|WAKE_LOCK|USE_FULL_SCREEN_INTENT)'" || true)
+          "$BT/aapt2" dump xmltree A2R-Link.apk --file AndroidManifest.xml | grep -q "XferService" || { echo "::error::XferService (نقل الخلفية) مش في المانيفست"; exit 1; }
+          PERMS=$(echo "$B" | grep -E "^uses-permission" | grep -vE "'android.permission.(INTERNET|ACCESS_NETWORK_STATE|ACCESS_WIFI_STATE|CHANGE_WIFI_MULTICAST_STATE|RECEIVE_BOOT_COMPLETED|FOREGROUND_SERVICE|FOREGROUND_SERVICE_SPECIAL_USE|FOREGROUND_SERVICE_DATA_SYNC|POST_NOTIFICATIONS|PACKAGE_USAGE_STATS|QUERY_ALL_PACKAGES|READ_PHONE_STATE|WRITE_EXTERNAL_STORAGE|READ_EXTERNAL_STORAGE|REQUEST_INSTALL_PACKAGES|READ_MEDIA_IMAGES|READ_MEDIA_VIDEO|READ_MEDIA_VISUAL_USER_SELECTED|WAKE_LOCK|USE_FULL_SCREEN_INTENT)'" || true)
           [ -z "$PERMS" ] || { echo "::error::فيه صلاحيات زيادة: $PERMS"; exit 1; }
           SZ=$(du -h A2R-Link.apk | cut -f1)
           echo "### ✅ A2R Link 1.6.$VC — الحجم $SZ — Android 5 وأحدث — شبكة البيت بس، من غير VPN" >> "$GITHUB_STEP_SUMMARY"
