@@ -68,6 +68,7 @@ import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -193,7 +194,8 @@ object Pure {
         b < 1024 -> "$b B"
         b < 1024L * 1024 -> String.format(Locale.ROOT, "%.1f KB", b / 1024.0)
         b < 1024L * 1024 * 1024 -> String.format(Locale.ROOT, "%.1f MB", b / 1048576.0)
-        else -> String.format(Locale.ROOT, "%.2f GB", b / 1073741824.0)
+        b < 1024L * 1024 * 1024 * 1024 -> String.format(Locale.ROOT, "%.2f GB", b / 1073741824.0)
+        else -> String.format(Locale.ROOT, "%.2f TB", b / 1099511627776.0)
     }
 
     fun fmtDur(ms: Long): String {
@@ -894,7 +896,8 @@ object XP {
     const val XV = 2
     const val CAPS = "multi,cancel,resume,folder,trust,queue"
     const val MAX_FILES = 2000
-    const val MAX_FILE = 8L * 1024 * 1024 * 1024
+    // كان 8 جيجا: ملف 8.43 جيجا (ISO) كان بيترفض من أول الطلب (bad_size) قبل أي بايت — الحد دلوقتي 1 تيرا، وكل الأحجام Long أصلًا
+    const val MAX_FILE = 1024L * 1024 * 1024 * 1024
     const val MAX_BODY = 512 * 1024
     const val ASK_MS = 100_000L        // الطلب بيترفض لوحده بعد 100 ثانية من غير رد
     const val V1_HOLD_MS = 100_000L    // الجهاز القديم بيستنى الرد على نفس الاتصال (115 ثانية) — لازم نرد قبلها
@@ -953,7 +956,8 @@ object XP {
         b < 1024 -> "$b B"
         b < 1024L * 1024 -> String.format(Locale.ROOT, "%.1f KB", b / 1024.0)
         b < 1024L * 1024 * 1024 -> String.format(Locale.ROOT, "%.1f MB", b / 1048576.0)
-        else -> String.format(Locale.ROOT, "%.2f GB", b / 1073741824.0)
+        b < 1024L * 1024 * 1024 * 1024 -> String.format(Locale.ROOT, "%.2f GB", b / 1073741824.0)
+        else -> String.format(Locale.ROOT, "%.2f TB", b / 1099511627776.0)
     }
     fun fmtSpeed(bps: Double): String = if (bps <= 0) "—" else fmtBytes(bps.toLong()) + "/s"
     fun fmtEta(sec: Long): String {
@@ -961,6 +965,57 @@ object XP {
         val s = minOf(sec, 359_999L)
         return if (s >= 3600) String.format(Locale.ROOT, "%d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60) else String.format(Locale.ROOT, "%02d:%02d", s / 60, s % 60)
     }
+
+    /** تصنيف استثناء الشبكة لكود ثابت يتعرض للمستخدم — قبل كده كان بيتبتلع ويرجع null بس */
+    fun netErr(e: Throwable): String {
+        val m = (e.message ?: "").lowercase(Locale.ROOT)
+        return when (e) {
+            is java.net.SocketTimeoutException -> if ("connect" in m) "connect_timeout" else "read_timeout"
+            is java.net.ConnectException -> "refused"
+            is java.net.UnknownHostException, is java.net.NoRouteToHostException -> "unreachable"
+            is java.io.EOFException -> "reset"
+            is java.net.SocketException -> if ("reset" in m || "broken pipe" in m || "abort" in m || "closed" in m) "reset" else "socket"
+            else -> "io"
+        }
+    }
+
+    /** سبب الفشل بالعربي — كل كود بييجي من المرسل أو من رد الجهاز التاني له معنى معروض، مفيش «اتقطع» وخلاص */
+    fun errAr(err: String): String {
+        if (err.isEmpty()) return "سبب غير معروف"
+        if ("bad_size" in err) return "الجهاز التاني رفض حجم الملف — نسخته فيها حد لحجم الملف، حدّثه لآخر نسخة وجرّب تاني"
+        if ("save_failed" in err) return "الجهاز التاني معرفش يحفظ الملف — يمكن المساحة خلصت عنده"
+        return when (err) {
+            "too_big_local" -> "الملف أكبر من الحد المسموح (1 تيرا)"
+            "no_storage_perm" -> "الجهاز التاني محتاج إذن حفظ الملفات"
+            "no_source" -> "الملف مبقاش ينفع يتقري من الجهاز ده"
+            "file_changed" -> "الملف اتغيّر أو صغّر أثناء النقل"
+            "gone" -> "الطلب مبقاش موجود عند الجهاز التاني — ابعته من الأول"
+            "queue_full", "busy" -> "الجهاز التاني مشغول / عنده طلبات مستنية — جرّب بعد شوية"
+            "rejected" -> "اترفض من الجهاز التاني"
+            "accept_timeout", "no_answer" -> "مردّش في الوقت المحدد"
+            "refused" -> "الجهاز التاني رفض الاتصال — البرنامج مقفول عنده أو الاتصال محجوب"
+            "connect_timeout" -> "معرفش يوصل للجهاز التاني — اتأكد إنه مفتوح وعلى نفس الواي فاي"
+            "read_timeout" -> "الجهاز التاني مردّش في الوقت المحدد"
+            "unreachable" -> "الجهاز التاني مش باين على الشبكة"
+            "reset" -> "الاتصال اتقطع من ناحية الجهاز التاني"
+            "socket", "io" -> "مشكلة في الاتصال بالجهاز التاني"
+            "stall" -> "النقل علّق ومفيش تقدم — الاتصال وقف"
+            "no_reply", "net" -> "مفيش رد من الجهاز التاني — اتأكد إنه مفتوح وعلى نفس الواي فاي"
+            "empty" -> "ملف فاضي"
+            "cancelled" -> "اتلغى"
+            else -> {
+                val mm = Regex("""^(?:offer|http)_(\d+)(?::(.+))?$""").find(err)
+                if (mm != null) "الجهاز التاني رد بخطأ " + mm.groupValues[1] + (if (mm.groupValues[2].isNotEmpty()) " (" + mm.groupValues[2] + ")" else "")
+                else "سبب غير معروف: $err"
+            }
+        }
+    }
+
+    /** مكان الاستكمال الآمن: عمره ما يبقى سالب ولا أكبر من حجم الملف (Long من أوله لآخره) */
+    fun resumeOff(have: Long, size: Long): Long = have.coerceIn(0L, maxOf(0L, size))
+    /** حجم القطعة الجاية من غير ما يعدّي اللي فاضل ولا حجم البافر */
+    fun chunkLen(left: Long, buf: Int): Int = if (left <= 0) 0 else minOf(buf.toLong(), left).toInt()
+    fun pct(got: Long, total: Long): Int = if (total <= 0) 0 else (got.coerceIn(0L, total) * 100 / total).toInt()
 
     fun dec(s: String): String = try { java.net.URLDecoder.decode(s, "UTF-8") } catch (e: Exception) { s }
     fun enc(s: String): String = try { java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20") } catch (e: Exception) { s }
@@ -1198,7 +1253,7 @@ class XRecv(val store: XStore, val host: XHost) {
         val f = o.files.getOrNull(i) ?: return err(400, "bad_index")
         if (f.done) return Pair(200, JSONObject().put("ok", true).put("have", f.s).put("done", true))
         if (off != f.have) return Pair(409, JSONObject().put("error", "offset").put("have", f.have))
-        if (len < 0 || off + len > f.s || (o.v1 && len != f.s)) return err(400, "bad_length")
+        if (len < 0 || len > f.s - off || (o.v1 && len != f.s)) return err(400, "bad_length")
         if (!store.canWrite()) return err(403, "no_storage_perm")
         synchronized(lock) { if (o.busy) return err(409, "busy"); o.busy = true }
         var out: OutputStream? = null
@@ -1207,8 +1262,9 @@ class XRecv(val store: XStore, val host: XHost) {
             if (o.startAt == 0L) o.startAt = now0
             o.lastSeen = now0
             o.trustTok = null // اتسلّم مع المفتاح
-            out = store.open(f.pk, f, off)
-            val buf = ByteArray(64 * 1024)
+            // كتابة مبفّرة 1MB: الكتابة على MediaStore/FUSE بقطع صغيرة كانت بتخنق السرعة
+            out = BufferedOutputStream(store.open(f.pk, f, off), 1024 * 1024)
+            val buf = ByteArray(1024 * 1024)
             var got = 0L
             var lastP = 0L
             while (got < len) {
@@ -1220,7 +1276,7 @@ class XRecv(val store: XStore, val host: XHost) {
                 f.have = off + got
                 val now = host.now()
                 o.lastSeen = now
-                if (now - lastP >= 300) { lastP = now; o.rate(now); host.progress(o) }
+                if (now - lastP >= 500) { lastP = now; o.rate(now); host.progress(o) }
             }
             out.close(); out = null
             if (got < len) {
@@ -1353,6 +1409,21 @@ object XRoutes {
 interface XSrc {
     val n: String; val r: String; val s: Long; val fp: String
     fun open(): InputStream
+    /** فتح من مكان الاستكمال — الافتراضي تخطّي بالقراية، والتنفيذات اللي تقدر تعمل seek بتعدّيه (مهم لملف 8 جيجا+) */
+    fun openAt(off: Long): InputStream {
+        val inp = open()
+        if (off <= 0) return inp
+        var left = off
+        val buf = ByteArray(256 * 1024)
+        while (left > 0) {
+            val k = try { inp.skip(left) } catch (e: Exception) { 0L }
+            if (k > 0) { left -= k; continue }
+            val r = inp.read(buf, 0, XP.chunkLen(left, buf.size))
+            if (r < 0) { try { inp.close() } catch (e: Exception) {}; throw java.io.IOException("file_shrank") }
+            left -= r
+        }
+        return inp
+    }
 }
 
 class XPeer(val id: String, val name: String, val host: String, val port: Int, val xv: Int, val kind: String) {
@@ -1385,6 +1456,7 @@ class XJob(val peer: XPeer, val src: List<XSrc>, val myId: String, val myName: S
     @Volatile var cur = -1
     @Volatile var speed = 0.0
     @Volatile var err = ""
+    @Volatile var lastNet = ""   // آخر سبب شبكة حقيقي (refused/timeout/stall…) بدل ما يتبتلع
     @Volatile var why = ""
     @Volatile var newTrust: String? = null
     @Volatile var auto = false
@@ -1393,6 +1465,7 @@ class XJob(val peer: XPeer, val src: List<XSrc>, val myId: String, val myName: S
     @Volatile var endAt = 0L
     @Volatile private var cancelled = false
     @Volatile private var conn: HttpURLConnection? = null
+    @Volatile private var sock: Socket? = null
     val sent = LongArray(src.size)
     val fileOk = BooleanArray(src.size)
     val fileErr = arrayOfNulls<String>(src.size)
@@ -1400,7 +1473,7 @@ class XJob(val peer: XPeer, val src: List<XSrc>, val myId: String, val myName: S
     var onChange: ((XJob) -> Unit)? = null
     var connect: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection }
     var pollMs = 1000L
-    var retryWaits = longArrayOf(1000, 2000, 3000, 4000, 5000)
+    var retryWaits = longArrayOf(1000, 2000, 4000, 8000, 15000, 30000)  // استكمال من آخر بايت وصل عند المستقبل
     private var oid = ""; private var opk = ""; private var okey = ""
     private var lastB = -1L; private var lastT = 0L; private var lastN = 0L
     var startGot = 0L
@@ -1410,7 +1483,7 @@ class XJob(val peer: XPeer, val src: List<XSrc>, val myId: String, val myName: S
     fun active() = state == "new" || state == "offering" || state == "waiting" || state == "sending"
     fun etaSec(): Long = if (speed <= 1) -1 else ((total - got()) / speed).toLong()
 
-    fun cancel() { cancelled = true; try { conn?.disconnect() } catch (e: Exception) {} }
+    fun cancel() { cancelled = true; try { conn?.disconnect() } catch (e: Exception) {}; try { sock?.close() } catch (e: Exception) {} }
 
     private fun ping(force: Boolean = false) {
         val t = now()
@@ -1420,7 +1493,118 @@ class XJob(val peer: XPeer, val src: List<XSrc>, val myId: String, val myName: S
         if (force || t - lastN >= 250) { lastN = t; try { onChange?.invoke(this) } catch (e: Exception) {} }
     }
 
+    // كشف التعليق: مفيش تقدم 90 ثانية (كتابة واقفة أو رد مجاش) = اقطع وحاول تاني من مكانك.
+    // readTimeout لوحده مش كفاية: الكتابة على سوكيت واقف بتعلّق من غير مهلة.
+    @Volatile private var wdAt = 0L
+    @Volatile private var wdStop = true
+    @Volatile private var wdFired = false
+    private fun startWatch(closeIt: () -> Unit) {
+        wdStop = false; wdFired = false; wdAt = now()
+        Thread({
+            while (!wdStop) {
+                try { Thread.sleep(5000) } catch (e: Exception) {}
+                if (!wdStop && !cancelled && now() - wdAt > 90_000) {
+                    wdFired = true
+                    try { closeIt() } catch (e: Exception) {}
+                    break
+                }
+            }
+        }, "a2r-stall").apply { isDaemon = true }.start()
+    }
+    private fun wdTouch() { wdAt = now() }
+    private fun stopWatch() { wdStop = true }
+
     private class R(val code: Int, val j: JSONObject)
+
+    /** إرسال البيانات بسوكيت خام: TCP_NODELAY + بافرات كبيرة + قطع 1MB من غير flush/JSON لكل قطعة.
+     *  HttpURLConnection مبيسمحش بضبط السوكيت، وبافراته الافتراضية صغيرة. البروتوكول نفسه HTTP/1.1
+     *  بـ Content-Length وConnection: close — متوافق مع Link القديم والكمبيوتر. */
+    private fun rawPost(path: String, n: Long, body: (OutputStream) -> Unit): R {
+        val sk = Socket(); sock = sk
+        try {
+            try { sk.tcpNoDelay = true } catch (e: Exception) {}
+            try { sk.sendBufferSize = 1024 * 1024 } catch (e: Exception) {}
+            try { sk.receiveBufferSize = 256 * 1024 } catch (e: Exception) {}
+            sk.connect(InetSocketAddress(peer.host, peer.port), 10_000)
+            sk.soTimeout = 0   // مفيش مهلة ثابتة وقت النقل — كشف التعليق بالتقدم (90 ثانية) بدلًا منها
+            startWatch { try { sk.close() } catch (e: Exception) {} }
+            val out = BufferedOutputStream(sk.getOutputStream(), 64 * 1024)
+            out.write(("POST $path HTTP/1.1\r\nHost: ${peer.host}:${peer.port}\r\n" +
+                "Content-Type: application/octet-stream\r\nContent-Length: $n\r\nConnection: close\r\n\r\n").toByteArray(Charsets.UTF_8))
+            body(out)   // قطع 1MB: بتعدّي البافر وتتكتب على السوكيت على طول
+            out.flush()
+            wdTouch()   // مهلة جديدة لرد المستقبل بعد ما يخلّص حفظ
+            val inp = BufferedInputStream(sk.getInputStream(), 64 * 1024)
+            val statusLine = readSockLine(inp) ?: throw java.io.IOException("no_reply")
+            val code = statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: throw java.io.IOException("bad_reply")
+            var clen = -1L; var chunked = false
+            while (true) {
+                val h = readSockLine(inp) ?: break
+                if (h.isEmpty()) break
+                val k = h.substringBefore(':').trim().lowercase(Locale.ROOT)
+                val v = h.substringAfter(':', "").trim()
+                if (k == "content-length") clen = v.toLongOrNull() ?: -1L
+                if (k == "transfer-encoding" && v.lowercase(Locale.ROOT).contains("chunked")) chunked = true
+            }
+            val txt = when {
+                chunked -> readChunked(inp)
+                clen > 0 -> String(readExactly(inp, minOf(clen, 64 * 1024L).toInt()), Charsets.UTF_8)
+                clen == 0L -> "{}"
+                else -> String(inp.readBytes().take(64 * 1024).toByteArray(), Charsets.UTF_8)   // لحد ما الاتصال يقفل
+            }
+            return R(code, try { JSONObject(txt.ifEmpty { "{}" }) } catch (e: Exception) { JSONObject() })
+        } finally {
+            stopWatch()
+            try { sk.close() } catch (e: Exception) {}
+            sock = null
+        }
+    }
+    private fun readSockLine(inp: InputStream): String? {
+        val b = ByteArrayOutputStream()
+        while (true) {
+            val c = inp.read()
+            if (c < 0) return if (b.size() == 0) null else String(b.toByteArray(), Charsets.UTF_8).trimEnd('\r')
+            if (c == '\n'.code) return String(b.toByteArray(), Charsets.UTF_8).trimEnd('\r')
+            if (b.size() < 8192) b.write(c)
+        }
+    }
+    private fun readExactly(inp: InputStream, n: Int): ByteArray {
+        val buf = ByteArray(n); var got = 0
+        while (got < n) { val r = inp.read(buf, got, n - got); if (r < 0) break; got += r }
+        return if (got == n) buf else buf.copyOf(got)
+    }
+    private fun readChunked(inp: InputStream): String {
+        val all = ByteArrayOutputStream()
+        while (true) {
+            val sz = readSockLine(inp)?.substringBefore(';')?.trim()?.toIntOrNull(16) ?: break
+            if (sz <= 0) { while (true) { val t = readSockLine(inp); if (t.isNullOrEmpty()) break }; break }
+            all.write(readExactly(inp, sz))
+            readSockLine(inp)   // CRLF بعد كل قطعة
+            if (all.size() > 64 * 1024) break
+        }
+        return String(all.toByteArray(), Charsets.UTF_8)
+    }
+    /** بيملأ البافر كله قبل الكتابة (مصدر SAF ممكن يرجّع قرايات صغيرة) — كتابة واحدة كبيرة على السوكيت */
+    private fun pump(inp: InputStream, out: OutputStream, total: Long, base: Long, idx: Int) {
+        val buf = ByteArray(1024 * 1024)
+        var left = total; var lastPing = 0L
+        while (left > 0) {
+            if (cancelled) throw java.io.IOException("cancelled")
+            val want = XP.chunkLen(left, buf.size)
+            var filled = 0
+            while (filled < want) {
+                val r = inp.read(buf, filled, want - filled)
+                if (r < 0) throw java.io.IOException("file_shrank")
+                filled += r
+            }
+            out.write(buf, 0, filled)
+            left -= filled
+            sent[idx] = base + (total - left)
+            wdTouch()
+            val t = now()
+            if (left == 0L || t - lastPing >= 250) { lastPing = t; ping() }   // تحديث الشاشة/الإشعار 4 مرات في الثانية بالكتير
+        }
+    }
 
     private fun http(method: String, path: String, body: ByteArray?, readTimeout: Int): R? {
         var u: HttpURLConnection? = null
@@ -1439,6 +1623,7 @@ class XJob(val peer: XPeer, val src: List<XSrc>, val myId: String, val myName: S
             val txt = inp?.use { it.readBytes().toString(Charsets.UTF_8) } ?: "{}"
             return R(code, try { JSONObject(txt) } catch (e: Exception) { JSONObject() })
         } catch (e: Exception) {
+            lastNet = XP.netErr(e)
             return null
         } finally { try { u?.disconnect() } catch (e: Exception) {}; conn = null }
     }
@@ -1448,7 +1633,7 @@ class XJob(val peer: XPeer, val src: List<XSrc>, val myId: String, val myName: S
         try {
             if (peer.xv >= 2) runV2() else runV1()
         } catch (e: Exception) {
-            if (cancelled) state = "cancelled" else { state = "failed"; if (err.isEmpty()) err = e.message ?: e.javaClass.simpleName }
+            if (cancelled) state = "cancelled" else { state = "failed"; if (err.isEmpty()) err = lastNet.ifEmpty { XP.netErr(e) } }
         }
         if (cancelled && state != "done") state = "cancelled"
         endAt = now()
@@ -1458,6 +1643,7 @@ class XJob(val peer: XPeer, val src: List<XSrc>, val myId: String, val myName: S
     private fun stop(st: String, e: String = ""): Boolean { state = st; if (e.isNotEmpty()) err = e; return false }
 
     private fun runV2() {
+        if (src.any { it.s < 0 || it.s > XP.MAX_FILE }) { stop("failed", "too_big_local"); return }
         state = "offering"; ping(true)
         val fa = JSONArray()
         for (s in src) fa.put(JSONObject().put("n", s.n).put("r", s.r).put("s", s.s).put("fp", s.fp))
@@ -1465,15 +1651,15 @@ class XJob(val peer: XPeer, val src: List<XSrc>, val myId: String, val myName: S
         if (!trustTok.isNullOrEmpty()) body.put("tt", trustTok)
         val r = http("POST", "/x2/offer", body.toString().toByteArray(Charsets.UTF_8), 15_000)
         if (cancelled) { state = "cancelled"; return }
-        if (r == null) { stop("failed", "no_reply"); return }
+        if (r == null) { stop("failed", lastNet.ifEmpty { "no_reply" }); return }
         if (r.code == 404 && r.j.optString("error") == "no_route") { v1 = true; runV1(); return }
         if (r.code == 503) { stop("failed", "queue_full"); return }
-        if (r.code != 200) { stop("failed", "offer_" + r.code); return }
+        if (r.code != 200) { stop("failed", "offer_" + r.code + ":" + r.j.optString("error")); return }
         oid = r.j.optString("id"); opk = r.j.optString("pk")
         state = "waiting"; ping(true)
         val have = waitAccept() ?: return
         state = "sending"
-        for (i in src.indices) sent[i] = minOf(have.optLong(i, 0), src[i].s)
+        for (i in src.indices) sent[i] = XP.resumeOff(have.optLong(i, 0), src[i].s)
         startGot = got()
         ping(true)
         for (i in src.indices) {
@@ -1493,7 +1679,7 @@ class XJob(val peer: XPeer, val src: List<XSrc>, val myId: String, val myName: S
         while (true) {
             if (cancelled) { sendCancel(); state = "cancelled"; return null }
             val s = status()
-            if (s == null) { if (++fails >= 12) { stop("failed", "no_reply"); return null } }
+            if (s == null) { if (++fails >= 12) { stop("failed", lastNet.ifEmpty { "no_reply" }); return null } }
             else {
                 fails = 0
                 when (val st = s.optString("state")) {
@@ -1504,8 +1690,8 @@ class XJob(val peer: XPeer, val src: List<XSrc>, val myId: String, val myName: S
                         val t = s.optString("trust"); if (t.isNotEmpty()) newTrust = t
                         return s.optJSONArray("have") ?: JSONArray()
                     }
-                    "rejected" -> { stop("rejected"); return null }
-                    "expired" -> { why = s.optString("why"); stop("expired"); return null }
+                    "rejected" -> { stop("rejected", "rejected"); return null }
+                    "expired" -> { why = s.optString("why"); stop("expired", if (why == "no_answer") "accept_timeout" else why); return null }
                     "cancelled" -> { why = "receiver"; stop("cancelled"); return null }
                     "gone" -> { stop("failed", "gone"); return null }
                     else -> { stop("failed", st); return null }
@@ -1540,12 +1726,12 @@ class XJob(val peer: XPeer, val src: List<XSrc>, val myId: String, val myName: S
             }
             if (cancelled) return false
             if (sent[i] > before) tries = 0
-            if (tries >= retryWaits.size) { state = "failed"; if (err.isEmpty()) err = "net"; return false }
+            if (tries >= retryWaits.size) { state = "failed"; if (err.isEmpty()) err = lastNet.ifEmpty { "net" }; return false }
             sleep(retryWaits[tries++])
             // نسأل المستقبل وصله لحد فين
             val s = status() ?: continue
             when (s.optString("state")) {
-                "accepted" -> sent[i] = minOf(s.optJSONArray("have")?.optLong(i, 0) ?: 0L, src[i].s)
+                "accepted" -> sent[i] = XP.resumeOff(s.optJSONArray("have")?.optLong(i, 0) ?: 0L, src[i].s)
                 "done" -> { fileOk[i] = true; return true }
                 "cancelled" -> { why = "receiver"; state = "cancelled"; return false }
                 "gone", "expired", "failed" -> { state = "failed"; err = "gone"; return false }
@@ -1555,68 +1741,37 @@ class XJob(val peer: XPeer, val src: List<XSrc>, val myId: String, val myName: S
     }
 
     /** "ok" | "retry" | "cancelled" | "fatal" */
-    private fun postData(i: Int, off: Long): String {
+    private fun postData(i: Int, off0: Long): String {
         val s = src[i]
+        val off = XP.resumeOff(off0, s.s)
         val n = s.s - off
-        var u: HttpURLConnection? = null
         var inp: InputStream? = null
         try {
-            inp = s.open()
-            skipFully(inp, off)
-            u = connect(URL("http://${peer.host}:${peer.port}/x2/data?id=$oid&key=$okey&i=$i&off=$off"))
-            conn = u
-            u.connectTimeout = 6000; u.readTimeout = 60_000; u.requestMethod = "POST"; u.doOutput = true; u.useCaches = false
-            u.setRequestProperty("Content-Type", "application/octet-stream")
-            u.setFixedLengthStreamingMode(n)
-            u.outputStream.use { out ->
-                val buf = ByteArray(64 * 1024)
-                var left = n
-                while (left > 0) {
-                    if (cancelled) throw java.io.IOException("cancelled")
-                    val r = inp.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
-                    if (r < 0) throw java.io.IOException("file_shrank")
-                    out.write(buf, 0, r)
-                    left -= r
-                    sent[i] = off + (n - left)
-                    ping()
-                }
-            }
-            val code = u.responseCode
-            val txt = try { (if (code in 200..299) u.inputStream else u.errorStream)?.use { it.readBytes().toString(Charsets.UTF_8) } ?: "{}" } catch (e: Exception) { "{}" }
-            val j = try { JSONObject(txt) } catch (e: Exception) { JSONObject() }
+            inp = s.openAt(off)
+            val r = rawPost("/x2/data?id=$oid&key=$okey&i=$i&off=$off", n) { out -> pump(inp!!, out, n, off, i) }
+            val code = r.code
+            val j = r.j
+            val srvErr = j.optString("error")
             return when {
                 code == 200 -> { sent[i] = s.s; "ok" }
                 code == 409 && j.optString("state") == "cancelled" -> "cancelled"
-                code == 409 && j.has("have") -> { sent[i] = minOf(j.optLong("have"), s.s); "retry" }
+                code == 409 && j.has("have") -> { sent[i] = XP.resumeOff(j.optLong("have"), s.s); "retry" }
                 code == 409 -> "retry"
-                code == 403 && j.optString("error") == "no_storage_perm" -> { err = "no_storage_perm"; fileErr[i] = err; "fatal" }
-                code == 403 || code == 404 -> { err = "gone"; "fatal" }
-                else -> "retry"
+                code == 400 && srvErr == "short" -> "retry"   // وصل ناقص: كمّل من have عند المستقبل
+                code == 403 && srvErr == "no_storage_perm" -> { err = "no_storage_perm"; fileErr[i] = err; "fatal" }
+                code == 403 || code == 404 -> { err = "gone"; fileErr[i] = err; "fatal" }
+                else -> { err = "http_" + code + ":" + srvErr; fileErr[i] = err; "fatal" }  // 500 save_failed (مساحة؟) وغيره: سبب واضح بدل إعادة عمياء
             }
         } catch (e: java.io.FileNotFoundException) {
             err = "no_source"; fileErr[i] = err; return "fatal"
         } catch (e: SecurityException) {
             err = "no_source"; fileErr[i] = err; return "fatal"
         } catch (e: Exception) {
-            if (e.message == "file_shrank") { err = "file_changed"; return "fatal" }
+            if (e.message == "file_shrank") { err = "file_changed"; fileErr[i] = err; return "fatal" }
+            lastNet = if (wdFired) "stall" else XP.netErr(e)
             return "retry"
         } finally {
             try { inp?.close() } catch (e: Exception) {}
-            try { u?.disconnect() } catch (e: Exception) {}
-            conn = null
-        }
-    }
-
-    private fun skipFully(inp: InputStream, n: Long) {
-        var left = n
-        var buf: ByteArray? = null
-        while (left > 0) {
-            val k = try { inp.skip(left) } catch (e: Exception) { 0L }
-            if (k > 0) { left -= k; continue }
-            if (buf == null) buf = ByteArray(64 * 1024)
-            val r = inp.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
-            if (r < 0) throw java.io.IOException("file_shrank")
-            left -= r
         }
     }
 
@@ -1634,33 +1789,28 @@ class XJob(val peer: XPeer, val src: List<XSrc>, val myId: String, val myName: S
             val offer = JSONObject().put("name", s.n).put("size", s.s).put("from", myName)
             val r = http("POST", "/file/offer", offer.toString().toByteArray(Charsets.UTF_8), (XP.V1_HOLD_MS + 15_000).toInt())
             if (cancelled) break
-            if (r == null) { fileErr[i] = "no_reply"; err = "no_reply"; break }
+            if (r == null) { fileErr[i] = lastNet.ifEmpty { "no_reply" }; err = fileErr[i]!!; break }
             if (r.code == 409) { fileErr[i] = "busy"; err = "busy"; continue }
-            if (r.code != 200) { fileErr[i] = "http_" + r.code; continue }
-            if (!r.j.optBoolean("accept")) { fileErr[i] = "rejected"; anyRej = true; continue }
+            if (r.code != 200) { fileErr[i] = "http_" + r.code + ":" + r.j.optString("error"); err = fileErr[i]!!; continue }
+            if (!r.j.optBoolean("accept")) { fileErr[i] = "rejected"; err = "rejected"; anyRej = true; continue }
             state = "sending"; ping(true)
             val id1 = r.j.optString("id"); val key1 = r.j.optString("key")
-            var u: HttpURLConnection? = null
             try {
-                u = connect(URL("http://${peer.host}:${peer.port}/file?id=$id1&key=$key1&name=${XP.enc(s.n)}"))
-                conn = u
-                u.connectTimeout = 8000; u.readTimeout = 120_000; u.requestMethod = "POST"; u.doOutput = true
-                u.setRequestProperty("Content-Type", "application/octet-stream")
-                u.setFixedLengthStreamingMode(s.s)
-                s.open().use { src0 ->
-                    u.outputStream.use { out ->
-                        val buf = ByteArray(64 * 1024); var tot = 0L
-                        while (tot < s.s) {
-                            if (cancelled) throw java.io.IOException("cancelled")
-                            val rd = src0.read(buf, 0, minOf(buf.size.toLong(), s.s - tot).toInt()); if (rd < 0) throw java.io.IOException("file_shrank")
-                            out.write(buf, 0, rd); tot += rd; sent[i] = tot; ping()
-                        }
-                    }
+                val r1 = s.open().use { src0 -> rawPost("/file?id=$id1&key=$key1&name=${XP.enc(s.n)}", s.s) { out -> pump(src0, out, s.s, 0L, i) } }
+                if (r1.code == 200) { fileOk[i] = true; anyOk = true; sent[i] = s.s }
+                else {
+                    fileErr[i] = "http_" + r1.code + ":" + r1.j.optString("error")
+                    err = fileErr[i]!!
                 }
-                if (u.responseCode == 200) { fileOk[i] = true; anyOk = true; sent[i] = s.s } else fileErr[i] = "http_" + u.responseCode
             } catch (e: Exception) {
-                fileErr[i] = if (cancelled) "cancelled" else "net"
-            } finally { try { u?.disconnect() } catch (e: Exception) {}; conn = null }
+                fileErr[i] = when {
+                    cancelled -> "cancelled"
+                    e.message == "file_shrank" -> "file_changed"
+                    wdFired -> "stall"
+                    else -> XP.netErr(e)
+                }
+                if (!cancelled) err = fileErr[i]!!
+            } finally { }
             ping(true)
         }
         cur = -1
@@ -1807,10 +1957,30 @@ class AStore(private val c: Context) : XStore {
 
 class USrc(private val c: Context, val uri: Uri, override val n: String, override val r: String, override val s: Long, override val fp: String) : XSrc {
     override fun open(): InputStream = c.contentResolver.openInputStream(uri) ?: throw java.io.FileNotFoundException("no_stream")
+    override fun openAt(off: Long): InputStream {
+        if (off <= 0) return open()
+        // seek حقيقي بدل قراية جيجات عند الاستكمال — لو المزود رفض، نرجع للتخطّي العادي
+        try {
+            val pfd = c.contentResolver.openFileDescriptor(uri, "r") ?: return super.openAt(off)
+            val fis = java.io.FileInputStream(pfd.fileDescriptor)
+            fis.channel.position(off)
+            return object : java.io.FilterInputStream(fis) {
+                override fun close() { try { super.close() } finally { try { pfd.close() } catch (e: Exception) {} } }
+            }
+        } catch (e: Exception) {
+            if (e is java.io.FileNotFoundException || e is SecurityException) throw e
+            return super.openAt(off)
+        }
+    }
 }
 class FSrc(val f: File, override val n: String, override val r: String, override val fp: String) : XSrc {
     override val s: Long = f.length()
     override fun open(): InputStream = java.io.FileInputStream(f)
+    override fun openAt(off: Long): InputStream {
+        val fis = java.io.FileInputStream(f)
+        if (off > 0) fis.channel.position(off)
+        return fis
+    }
 }
 
 object Xfer {
@@ -1833,9 +2003,9 @@ object Xfer {
     val store: AStore by lazy { AStore(ctx()) }
     val host = object : XHost {
         override fun now() = System.currentTimeMillis()
-        override fun changed() { Ui.changed() }
+        override fun changed() { Ui.changed(); fgSync() }
         override fun ask(o: XIn) { notifyAsk(ctx(), o); Ui.changed() }
-        override fun progress(o: XIn) { progressNotif(ctx()) }
+        override fun progress(o: XIn) { progressNotif(ctx()); fgSync() }
         override fun finished(o: XIn) { inDone(ctx(), o) }
         override fun trusted(): JSONObject = Xfer.trusted()
         override fun saveTrusted(o: JSONObject) { Cfg.p.edit().putString("trusted", o.toString()).apply(); Ui.changed() }
@@ -1873,11 +2043,11 @@ object Xfer {
     private fun putTrustOut(peerId: String, tok: String) { val o = trustOut(); o.put(peerId, tok); Cfg.p.edit().putString("trust_out", o.toString()).apply() }
 
     // ---------- السجل ----------
-    fun log(dir: String, name: String, size: Long, other: String, uri: String = "", g: String = "", st: String = "ok", r: String = "", cnt: Int = 1) {
+    fun log(dir: String, name: String, size: Long, other: String, uri: String = "", g: String = "", st: String = "ok", r: String = "", cnt: Int = 1, err: String = "") {
         synchronized(this) {
             val a = history()
             a.put(JSONObject().put("t", System.currentTimeMillis()).put("d", dir).put("n", name).put("s", size).put("o", other.take(40)).put("u", uri)
-                .put("g", g).put("st", st).put("r", r).put("c", cnt))
+                .put("g", g).put("st", st).put("r", r).put("c", cnt).put("e", err))
             while (a.length() > LOG_MAX) a.remove(0)
             Cfg.p.edit().putString("xfer_log", a.toString()).apply()
         }
@@ -1908,14 +2078,16 @@ object Xfer {
         init(c)
         val j = XJob(peer, srcs, Cfg.id, Cfg.name, trustTokFor(peer.id))
         jobMeta[j.id] = meta.put("peer", peer.json())
-        j.onChange = { progressNotif(ctx()); Ui.changed() }
+        j.onChange = { progressNotif(ctx()); Ui.changed(); fgSync() }
         jobs.add(j)
+        fgSync()   // خدمة الخلفية بتشتغل لوحدها مع النقل — الخروج من التطبيق مبيوقّفوش
         while (jobs.size > 8) { val old = jobs.firstOrNull { !it.active() } ?: break; jobs.remove(old); jobMeta.remove(old.id) }
         Thread({
             locks(true)
             try { j.run() } finally { locks(false) }
             j.newTrust?.let { putTrustOut(peer.id, it) }
             outDone(ctx(), j)
+            fgSync()
             kick()
         }, "a2r-send").start()
         kick()
@@ -1931,7 +2103,8 @@ object Xfer {
         if (j.state != "done" && left > 0) {
             val st = if (j.state == "cancelled") "cancel" else if (j.state == "rejected" || j.state == "expired") "rej" else "fail"
             val first = j.src.indices.first { !j.fileOk[it] }
-            log("out", j.src[first].n, j.src.indices.filter { !j.fileOk[it] }.fold(0L) { a, i -> a + j.src[i].s }, j.peer.name, "", g, st, j.src[first].r, left)
+            log("out", j.src[first].n, j.src.indices.filter { !j.fileOk[it] }.fold(0L) { a, i -> a + j.src[i].s }, j.peer.name, "", g, st, j.src[first].r, left,
+                j.err.ifEmpty { j.fileErr[first] ?: "" })
             jobMeta[j.id]?.let { m ->
                 val fs = m.optJSONArray("files") ?: JSONArray(); val keep = JSONArray()
                 for (i in 0 until fs.length()) if (i < j.fileOk.size && !j.fileOk[i]) keep.put(fs.optJSONObject(i))
@@ -1944,10 +2117,11 @@ object Xfer {
             "expired" -> "«${j.peer.name}» مردّش"
             "cancelled" -> if (j.why == "receiver") "«${j.peer.name}» لغى النقل" else "اتلغى"
             "partial" -> "اتبعت $okN من ${j.src.size}"
-            else -> "النقل اتقطع — جرّب تاني من السجل"
+            else -> "النقل اتقطع — " + XP.errAr(j.err.ifEmpty { j.lastNet })
         }
         progressNotif(c)
         Ui.changed()
+        fgSync()
     }
 
     private fun inDone(c: Context, o: XIn) {
@@ -1962,6 +2136,7 @@ object Xfer {
         if (okN > 0) notifyDone(c, o, okN)
         progressNotif(c)
         Ui.changed()
+        fgSync()
     }
 
     // ---------- الثريد اللي بيمشّي الطابور والإشعارات + قفل الواي فاي وقت النقل ----------
@@ -1977,7 +2152,7 @@ object Xfer {
                     try { Thread.sleep(1000) } catch (e: Exception) {}
                     try { recv.tick() } catch (e: Exception) {}
                     val busy = recv.snapshot().any { !it.ended() } || jobs.any { it.active() }
-                    if (busy) { idle = 0; progressNotif(ctx()); Ui.tick() } else idle++
+                    if (busy) { idle = 0; progressNotif(ctx()); Ui.tick(); fgSync() } else idle++
                 }
             } finally { locks(false); ticking = false; try { progressNotif(ctx()) } catch (e: Exception) {} }
         }, "a2r-x2tick").apply { isDaemon = true }.start()
@@ -2020,8 +2195,8 @@ object Xfer {
         val i = Intent(c, MainActivity::class.java).apply { this.action = action; putExtra("offer", id); addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP) }
         return PendingIntent.getActivity(c, req, i, flags())
     }
-    private fun svcPi(c: Context, action: String, id: String, req: Int): PendingIntent {
-        val i = Intent(c, LinkService::class.java).apply { this.action = action; putExtra("offer", id) }
+    private fun svcPi(c: Context, action: String, id: String, req: Int, xfer: Boolean = false): PendingIntent {
+        val i = Intent(c, if (xfer) XferService::class.java else LinkService::class.java).apply { this.action = action; putExtra("offer", id) }
         return PendingIntent.getService(c, req, i, flags())
     }
     @Suppress("DEPRECATION")
@@ -2062,37 +2237,65 @@ object Xfer {
         try { nm(c).notify(("done" + o.id).hashCode(), n0) } catch (e: Exception) {}
     }
 
+    /** فيه نقل شغال فعلًا (إرسال أو استقبال مقبول)؟ */
+    fun transferActive(): Boolean =
+        jobs.any { it.active() } || recv.snapshot().any { it.state == "accepted" }
+
+    @Volatile private var lastFgTry = 0L
+    /** خدمة نقل في الخلفية (dataSync) بتشتغل لوحدها أول ما النقل يبدأ وتقف لما يخلص/يفشل/يتلغي —
+     *  الخروج من التطبيق أو قفل الشاشة مبيوقّفش النقل، ومش لازم تدوس «خليها في الخلفية».
+     *  لو أندرويد رفض بدء الخدمة من الخلفية، بنحاول تاني كل ثانيتين (وخدمة Link الأساسية شغالة أصلًا). */
+    fun fgSync() {
+        val c = app ?: return
+        try {
+            if (transferActive()) {
+                if (XferService.running) return
+                val now = System.currentTimeMillis()
+                if (now - lastFgTry < 2000) return
+                lastFgTry = now
+                XferService.start(c)
+            } else if (XferService.running) XferService.stop(c)
+        } catch (e: Exception) {}
+    }
+
     private var lastProg = 0L
-    /** إشعار واحد للتقدم (إرسال أو استقبال) — بيتحدّث كل ثانية تقريبًا */
+    /** إشعار واحد للتقدم (إرسال أو استقبال) — بيتحدّث كل ثانية تقريبًا، وهو نفسه إشعار خدمة الخلفية */
     fun progressNotif(c: Context) {
         val now = System.currentTimeMillis()
-        val j = jobs.lastOrNull { it.active() }
-        val o = recv.snapshot().lastOrNull { it.state == "accepted" && it.startAt > 0 }
-        if (j == null && o == null) { try { nm(c).cancel(NID_PROG) } catch (e: Exception) {}; return }
+        if (!transferActive()) { try { nm(c).cancel(NID_PROG) } catch (e: Exception) {}; return }
         if (now - lastProg < 900) return
         lastProg = now
+        // إشعار الخدمة لازم يظهر حتى لو إذن الإشعارات مرفوض (أندرويد بيخفيه من الدرج بس الخدمة شغالة)
+        if (!XferService.running && !Perm.notif(c)) return
+        val n = progressNotification(c) ?: return
+        try { nm(c).notify(NID_PROG, n) } catch (e: Exception) {}
+    }
+
+    /** بيبني إشعار التقدم الحالي (عنوان + نسبة + سرعة + فاضل + زرار إلغاء) — null لو مفيش نقل */
+    fun progressNotification(c: Context): Notification? {
+        val j = jobs.lastOrNull { it.active() }
+        val o = recv.snapshot().lastOrNull { it.state == "accepted" }
+        if (j == null && o == null) return null
         ensureChannel(c)
-        if (!Perm.notif(c)) return
         val title: String; val got: Long; val total: Long; val sp: Double; val eta: Long; val cnt: String; val cancel: PendingIntent
         if (j != null) {
             title = if (j.state == "waiting") "مستني «${j.peer.name}» يقبل…" else "بيبعت لـ «${j.peer.name}»"
             got = j.got(); total = j.total; sp = j.speed; eta = j.etaSec(); cnt = "${j.doneCount()} من ${j.src.size}"
-            cancel = svcPi(c, "x2_cancel_out", j.id, ("co" + j.id).hashCode())
+            cancel = svcPi(c, "x2_cancel_out", j.id, ("co" + j.id).hashCode(), true)
         } else {
             o!!
             title = "بيستقبل من «${o.from}»"
             got = o.got(); total = o.total; sp = o.speed; eta = o.etaSec(); cnt = "${o.doneCount()} من ${o.files.size}"
-            cancel = svcPi(c, "x2_cancel_in", o.id, ("ci" + o.id).hashCode())
+            cancel = svcPi(c, "x2_cancel_in", o.id, ("ci" + o.id).hashCode(), true)
         }
         val pct = if (total > 0) (got * 100 / total).toInt() else 0
-        val n = nb(c, CHP, false).setSmallIcon(ic(c)).setContentTitle(title)
+        return nb(c, CHP, false).setSmallIcon(ic(c)).setContentTitle(title)
             .setContentText("$pct% • $cnt • ${XP.fmtSpeed(sp)} • فاضل ${XP.fmtEta(eta)}")
-            .setProgress(100, pct, j?.state == "waiting" || j?.state == "offering")
+            .setProgress(100, pct, j?.state == "waiting" || j?.state == "offering" || (j == null && o!!.startAt == 0L))
             .setOngoing(true).setOnlyAlertOnce(true)
             .setContentIntent(actPi(c, "x2_view", j?.id ?: o!!.id, 4711))
             .addAction(Notification.Action.Builder(ic(c), "إلغاء", cancel).build())
             .build()
-        try { nm(c).notify(NID_PROG, n) } catch (e: Exception) {}
     }
 
     // ---------- البحث عن الأجهزة ----------
@@ -2314,6 +2517,7 @@ object Server {
             try {
                 val s = ServerSocket()
                 s.reuseAddress = true
+                try { s.receiveBufferSize = 1024 * 1024 } catch (e: Exception) {}   // قبل الـ bind علشان نافذة TCP تكبر من أول اتصال
                 s.bind(InetSocketAddress(HTTP_PORT), 8)
                 ss = s
                 while (running) {
@@ -2360,7 +2564,11 @@ object Server {
 
     private fun handle(c: Context, k: Socket) {
         k.soTimeout = 15000
-        val i = BufferedInputStream(k.getInputStream())
+        try { k.tcpNoDelay = true } catch (e: Exception) {}
+        try { k.receiveBufferSize = 1024 * 1024 } catch (e: Exception) {}
+        try { k.sendBufferSize = 256 * 1024 } catch (e: Exception) {}
+        // بافر قراية 1MB: الافتراضي 8KB كان بيخنق استقبال الملفات (قراية صغيرة ورا صغيرة)
+        val i = BufferedInputStream(k.getInputStream(), 1024 * 1024)
         val o = k.getOutputStream()
         if (!Pure.isLan(k.inetAddress)) return send(o, 403, JSONObject().put("error", "not_lan"))
         val r = XP.readHead(i) ?: return
@@ -2588,6 +2796,112 @@ class LinkService : Service() {
             val i = Intent(c, LinkService::class.java)
             try { if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i) else c.startService(i) } catch (e: Exception) {}
         }
+    }
+}
+
+// ====================== خدمة نقل الملفات في الخلفية (dataSync) ======================
+// بتشتغل لوحدها أول ما نقل يبدأ (إرسال أو استقبال) وبتقف لما يخلص/يفشل/يتلغي.
+// إشعارها هو إشعار التقدم نفسه (نسبة/سرعة/فاضل + إلغاء)، وماسكة WakeLock + WifiLock عالي الأداء
+// طول النقل، فالخروج من التطبيق أو قفل الشاشة مبيوقّفش النقل. الاستكمال زي ما هو (أجزاء محفوظة).
+class XferService : Service() {
+    private val h = Handler(Looper.getMainLooper())
+    private var wl: PowerManager.WakeLock? = null
+    private var wfl: WifiManager.WifiLock? = null
+    private val loop = object : Runnable {
+        override fun run() {
+            if (!Xfer.transferActive()) { stopNow(); return }
+            holdLocks()
+            val n = Xfer.progressNotification(this@XferService)
+            if (n != null) try {
+                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(Xfer.NID_PROG, n)
+            } catch (e: Exception) {}
+            h.postDelayed(this, 1000)
+        }
+    }
+
+    override fun onBind(i: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        running = true
+        CrashLog.install(this)
+        Cfg.init(this)
+        Xfer.init(this)
+        holdLocks()
+        goForeground()
+        h.post(loop)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val id = intent?.getStringExtra("offer")
+        if (id != null) {
+            Xfer.init(this)
+            when (intent.action) {
+                "x2_cancel_in" -> Xfer.recv.cancel(id, "me")
+                "x2_cancel_out" -> Xfer.job(id)?.cancel()
+            }
+            Xfer.kick(); Ui.changed()
+        }
+        if (!Xfer.transferActive()) { stopNow(); return START_NOT_STICKY }
+        goForeground()
+        return START_NOT_STICKY
+    }
+
+    // شيل التطبيق من «الأخيرة» مبيوقّفش النقل — الخدمة بتكمل لحد ما النقل يخلص
+    override fun onTaskRemoved(rootIntent: Intent?) { super.onTaskRemoved(rootIntent) }
+
+    // أندرويد 15: خدمة dataSync ليها حد زمني — لما يخلص بنقف نضيف (الاستكمال من الأجزاء المحفوظة)
+    override fun onTimeout(startId: Int, fgsType: Int) { stopNow() }
+
+    override fun onDestroy() {
+        running = false
+        h.removeCallbacks(loop)
+        releaseLocks()
+        super.onDestroy()
+    }
+
+    private fun stopNow() {
+        try { if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE) else @Suppress("DEPRECATION") stopForeground(true) } catch (e: Exception) {}
+        stopSelf()
+    }
+
+    private fun goForeground() {
+        val n = Xfer.progressNotification(this) ?: return
+        try {
+            // 1 = FOREGROUND_SERVICE_TYPE_DATA_SYNC (لازم من أندرويد 14 مع إذن FOREGROUND_SERVICE_DATA_SYNC)
+            if (Build.VERSION.SDK_INT >= 29) startForeground(Xfer.NID_PROG, n, 1)
+            else startForeground(Xfer.NID_PROG, n)
+        } catch (e: Exception) {}
+    }
+
+    private fun holdLocks() {
+        try {
+            if (wl?.isHeld != true)
+                wl = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "a2r:xfer-fg")
+                    .apply { setReferenceCounted(false); acquire(6 * 3600_000L) }
+        } catch (e: Exception) {}
+        try {
+            if (wfl?.isHeld != true) {
+                @Suppress("DEPRECATION")
+                wfl = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+                    .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "a2r:xfer-fg")
+                    .apply { setReferenceCounted(false); acquire() }
+            }
+        } catch (e: Exception) {}
+    }
+    private fun releaseLocks() {
+        try { wl?.release() } catch (e: Exception) {}; wl = null
+        try { wfl?.release() } catch (e: Exception) {}; wfl = null
+    }
+
+    companion object {
+        @Volatile var running = false
+        fun start(c: Context) {
+            val i = Intent(c, XferService::class.java)
+            try { if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i) else c.startService(i) } catch (e: Exception) {}
+        }
+        fun stop(c: Context) { try { c.stopService(Intent(c, XferService::class.java)) } catch (e: Exception) {} }
     }
 }
 
@@ -3447,6 +3761,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume(); resumed = true; Ui.hook = { onUiChanged() }; Ui.tickHook = { onUiChanged() }
+        Xfer.init(this); Xfer.fgSync(); Xfer.progressNotif(this)   // الرجوع للتطبيق يعرض التقدم الحي على طول
         // 1.6: الإعدادات بتتقفل لوحدها لو التطبيق فضل برّه أكتر من 3 دقايق
         if (page == 1 && System.currentTimeMillis() - Prot.lastUnlock > 3 * 60_000L) { page = 0; Prot.lock() }
         build()
@@ -4543,8 +4858,17 @@ class MainActivity : Activity() {
     private fun srcOf(s: XSel): XSrc = if (s.file != null) FSrc(s.file, s.n, s.r, s.fp) else USrc(this, s.uri!!, s.n, s.r, s.s, s.fp)
     private fun metaOf(s: XSel): JSONObject = JSONObject().put("n", s.n).put("r", s.r).put("s", s.s).put("fp", s.fp).put("k", s.kind).also { if (s.file != null) it.put("f", s.file.absolutePath) else it.put("u", s.uri.toString()) }
 
+    private var askedNotif = false
+    /** إذن الإشعارات (أندرويد 13+): بنطلبه مرة أول نقل علشان إشعار التقدم/الإلغاء يبان — النقل بيبدأ في كل الأحوال */
+    private fun ensureNotifPerm() {
+        if (askedNotif || Build.VERSION.SDK_INT < 33 || Perm.notif(this)) return
+        askedNotif = true
+        try { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10) } catch (e: Exception) {}
+    }
+
     private fun startSend(p: XPeer) {
         if (sel.isEmpty()) { goPage(2); return }
+        ensureNotifPerm()
         val list = sel.values.toList()
         val meta = JSONObject().put("files", JSONArray().also { a -> list.forEach { a.put(metaOf(it)) } })
         val j = Xfer.startJob(this, p, list.map { srcOf(it) }, meta)
@@ -4623,7 +4947,7 @@ class MainActivity : Activity() {
                     .setPositiveButton("وقّف") { _, _ -> if (out) j!!.cancel() else Xfer.recv.cancel(o!!.id, "me"); Xfer.kick() }.setNegativeButton("كمّل", null).show()
             }
         }
-        val bgB = btn("خليها في الخلفية") { goPage(0) }; bgB.layoutParams = lp(0, WC, 1f).apply { marginStart = dp(4) }
+        val bgB = btn("خليها في الخلفية") { moveTaskToBack(true) }   // النقل بيكمل في الخلفية لوحده أصلًا، حتى من غير الزرار ده; bgB.layoutParams = lp(0, WC, 1f).apply { marginStart = dp(4) }
         btns.addView(cancelB); btns.addView(bgB); root.addView(btns)
         val endBox = LinearLayout(this); endBox.orientation = LinearLayout.VERTICAL; root.addView(endBox)
         var endShown = false
@@ -4632,7 +4956,7 @@ class MainActivity : Activity() {
             val got = if (out) j!!.got() else o!!.got(); val total = if (out) j!!.total else o!!.total
             val sp = if (out) j!!.speed else o!!.speed; val eta = if (out) j!!.etaSec() else o!!.etaSec()
             val dn = if (out) j!!.doneCount() else o!!.doneCount()
-            val pct = if (total > 0) (got * 100 / total).toInt() else if (st == "done") 100 else 0
+            val pct = if (total > 0) XP.pct(got, total) else if (st == "done") 100 else 0
             ring.spin = out && (st == "waiting" || st == "offering")
             ring.frac = if (total > 0) got.toFloat() / total else if (st == "done") 1f else 0f
             ring.big = if (ring.spin) "…" else "$pct%"
@@ -4648,11 +4972,11 @@ class MainActivity : Activity() {
                 out && st == "waiting" && j!!.pos > 0 -> "في الطابور عند «$other» — قبلك ${j.pos}"
                 out && st == "waiting" -> "مستني «$other» يقبل" + (if (j!!.left > 0) " — " + XP.fmtEta(j.left / 1000) else "")
                 st == "done" -> "خلص ✓"
-                st == "partial" -> "اتبعت جزء — شوف الملفات تحت"
+                st == "partial" -> "اتبعت جزء — " + XP.errAr(j!!.err.ifEmpty { j.fileErr.firstOrNull { it != null } ?: "" })
                 st == "rejected" -> "«$other» رفض"
                 st == "expired" -> "«$other» مردّش"
                 st == "cancelled" -> if ((out && j!!.why == "receiver") || (!out && o!!.why == "sender")) "«$other» لغى النقل" else "اتلغى"
-                st == "failed" -> "النقل اتقطع" + (if (out && j!!.err == "no_storage_perm") " — الجهاز التاني محتاج إذن حفظ الملفات" else if (out && j!!.err == "no_source") " — الملف مبقاش ينفع يتقري" else "")
+                st == "failed" -> "النقل اتقطع — " + (if (out) XP.errAr(j!!.err.ifEmpty { j.lastNet }) else XP.errAr(o!!.why))
                 else -> ""
             }
             for ((k, bar, tvS) in rowsV) {
@@ -4664,7 +4988,7 @@ class MainActivity : Activity() {
                 val e = if (out) j!!.fileErr[k] else null
                 tvS.text = when {
                     ok -> if (out) "اتبعت ✓" else "وصل ✓"
-                    e == "rejected" -> "اترفض"; e == "empty" -> "فاضي"; e == "busy" -> "مشغول"
+                    e != null -> XP.errAr(e)
                     have > 0 -> XP.fmtBytes(have) + " / " + XP.fmtBytes(sz)
                     else -> "مستني"
                 }
@@ -4756,7 +5080,8 @@ class MainActivity : Activity() {
             if (Build.VERSION.SDK_INT in 23..28 && !Perm.has(this@MainActivity, Manifest.permission.WRITE_EXTERNAL_STORAGE)) {
                 requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 9); toast("اسمح بحفظ الملفات الأول وبعدين اقبل"); return@sendBtn
             }
-            Xfer.recv.decide(a.id, true, trustBox); Xfer.kick()
+            ensureNotifPerm()
+            Xfer.recv.decide(a.id, true, trustBox); Xfer.kick(); Xfer.fgSync()
             viewIn = a.id; viewJob = null; goPage(4)
         }
         acc.layoutParams = lp(0, MP, 1f).apply { marginStart = dp(5) }
@@ -4812,7 +5137,12 @@ class MainActivity : Activity() {
         val who = (if (g.d == "in") "من " else "لـ ") + o.optString("o")
         val title = if (many) { val k = g.items.map { Xfer.kindOf(it.optString("n")) }.distinct(); "${g.count} " + (if (k == listOf("img")) "صورة" else if (k == listOf("vid")) "فيديو" else "ملف") + " $who" } else o.optString("n") + " " + who
         c.addView(tv(title, 14f, Color.WHITE, true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE })
-        val stT = when (g.st) { "cancel" -> "اتلغى"; "fail" -> "النقل اتقطع — جرّب تاني"; "rej" -> "اترفض / مردّش"; else -> "" }
+        val stT = when (g.st) {
+            "cancel" -> "اتلغى"
+            "fail" -> "النقل اتقطع" + (if (o.optString("e").isNotEmpty()) " — " + XP.errAr(o.optString("e")) else " — جرّب تاني")
+            "rej" -> if (o.optString("e").isNotEmpty()) XP.errAr(o.optString("e")) else "اترفض / مردّش"
+            else -> ""
+        }
         c.addView(tv((if (g.d == "in") "⬇ " else "⬆ ") + XP.fmtBytes(g.size) + " • " + android.text.format.DateFormat.format("HH:mm", g.t) + (if (stT.isNotEmpty()) " — $stT" else ""), 12f, if (failed) 0xFFFF9A9A.toInt() else MUTED))
         r.addView(c)
         r.addView(TextView(this).apply { text = "⋮"; textSize = 22f; setTextColor(MUTED); gravity = Gravity.CENTER; layoutParams = lp(dp(40), dp(44)); setOnClickListener { v -> histMenu(v, g) } })
