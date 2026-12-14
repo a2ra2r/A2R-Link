@@ -2096,7 +2096,15 @@ object Xfer {
     }
 
     // ---------- البحث عن الأجهزة ----------
-    /** بيسأل الشبكة «مين فيه A2R؟» (Link والكمبيوتر) ويجمع الردود. بيشتغل على ثريد. */
+    // الكمبيوتر بيعلن عن نفسه كل 5 ثواني (broadcast على 47811) — بنسجّله هنا أول ما نسمعه
+    private val announced = java.util.concurrent.ConcurrentHashMap<String, Pair<XPeer, Long>>()
+    fun notePeer(peer: XPeer) { announced[peer.id] = Pair(peer, System.currentTimeMillis()) }
+    @Volatile private var lastSweepAt = 0L
+
+    /** بيسأل الشبكة «مين فيه A2R؟» (Link والكمبيوتر) ويجمع الردود. بيشتغل على ثريد.
+     *  لو الـ broadcast مجابش كمبيوتر (راوتر/أكسس بيفلتره — وده كان بيخفي الكمبيوتر من الرادار
+     *  بينما A2R Home بيلاقيه بفحص الشبكة): بنفحص عناوين الشبكة على /hello زي Home،
+     *  مرة كل 20 ثانية بالكتير علشان منزحمش الشبكة. */
     fun scan(ms: Long = 1500): List<XPeer> {
         val out = LinkedHashMap<String, XPeer>()
         var s: DatagramSocket? = null
@@ -2126,7 +2134,44 @@ object Xfer {
             }
         } catch (e: Exception) {
         } finally { try { s?.close() } catch (e: Exception) {} }
+        val now = System.currentTimeMillis()
+        for ((id, v) in announced) if (now - v.second < 15_000 && !out.containsKey(id)) out[id] = v.first
+        if (out.values.none { it.kind == "pc" } && now - lastSweepAt > 20_000) {
+            lastSweepAt = now
+            for (peer in sweepHello()) out[peer.id] = peer
+        }
         return out.values.toList()
+    }
+
+    /** فحص TCP لعناوين الشبكة (x.x.x.1..254) على /hello — احتياطي لما الـ broadcast يتفلتر. */
+    private fun sweepHello(): List<XPeer> {
+        val prefixes = LinkedHashSet<String>(); val mine = HashSet<String>()
+        try {
+            for (ni in NetworkInterface.getNetworkInterfaces()) {
+                if (!ni.isUp || ni.isLoopback) continue
+                for (ia in ni.interfaceAddresses) {
+                    val a = ia.address
+                    if (a is Inet4Address && Pure.isLan(a)) {
+                        val ip = a.hostAddress ?: continue
+                        mine.add(ip); prefixes.add(ip.substringBeforeLast('.'))
+                    }
+                }
+            }
+        } catch (e: Exception) {}
+        if (prefixes.isEmpty()) return emptyList()
+        val found = java.util.concurrent.ConcurrentLinkedQueue<XPeer>()
+        val pool = Executors.newFixedThreadPool(32)
+        val latch = CountDownLatch(prefixes.size * 254)
+        for (pre in prefixes) for (i in 1..254) {
+            val ip = "$pre.$i"
+            pool.execute {
+                try { if (ip !in mine) hello(ip)?.let { found.add(it) } } catch (e: Exception) {}
+                latch.countDown()
+            }
+        }
+        try { latch.await(25, TimeUnit.SECONDS) } catch (e: Exception) {}
+        pool.shutdownNow()
+        return found.toList()
     }
 
     /** «اكتب رقمه على الشبكة»: بيجرب Link (47810) وبعدين الكمبيوتر (47800) */
@@ -2138,7 +2183,7 @@ object Xfer {
             var u: HttpURLConnection? = null
             try {
                 u = URL("http://$ip:$port/hello").openConnection() as HttpURLConnection
-                u.connectTimeout = 2500; u.readTimeout = 3000
+                u.connectTimeout = 700; u.readTimeout = 900
                 if (u.responseCode != 200) continue
                 val j = JSONObject(u.inputStream.use { it.readBytes().toString(Charsets.UTF_8) })
                 XPeer.fromHello(j, ip, Cfg.id)?.let { return it }
@@ -2293,9 +2338,16 @@ object Server {
                     val p = DatagramPacket(buf, buf.size)
                     s.receive(p)
                     val msg = String(p.data, 0, p.length).trim()
-                    if (msg == "A2R-LINK?" && Pure.isLan(p.address)) {
+                    if (!Pure.isLan(p.address)) continue
+                    if (msg == "A2R-LINK?") {
                         val r = hello().toString().toByteArray()
                         s.send(DatagramPacket(r, r.size, p.address, p.port))
+                    } else if (msg.startsWith("{")) {
+                        // إعلان كمبيوتر/جهاز تاني عن نفسه — نسجّله علشان يظهر في الرادار على طول
+                        try {
+                            val host = p.address.hostAddress
+                            if (host != null) XPeer.fromHello(JSONObject(msg), host, Cfg.id)?.let { Xfer.notePeer(it) }
+                        } catch (e: Exception) {}
                     }
                 }
             } catch (e: Exception) {
@@ -2850,11 +2902,24 @@ class Upd(private val act: Activity) {
     private var tag: String? = null; private var apkUrl: String? = null; private var pageUrl: String? = null
     private var apkSize = -1L
     private var pendingInstall: File? = null   // مستني إذن «تثبيت تطبيقات غير معروفة» (أندرويد 8+)
+    // updresume: التنزيل بيتحفظ في «التنزيلات» باسم فيه النسخة وبيكمل بـ Range بعد قفل التطبيق
+    @Volatile var kind = 0   // 0 مفيش، 1 ناقص (استكمال)، 2 كامل ومتفحص (تثبيت)
+    @Volatile private var svTag = ""; @Volatile private var svUrl = ""; @Volatile private var svTotal = 0L
+    @Volatile private var svGot = 0L; @Volatile private var svUri = ""; @Volatile private var svPath = ""
+    @Volatile private var svName = ""; @Volatile private var svEtag = ""; @Volatile private var svDone = false
+    @Volatile private var readyFile: File? = null
+    private var pendingDl = false
     @Volatile private var cancelDl = false
     /** الشاشة بتقول هل ينفع نسأل دلوقتي (الشاشة الرئيسية بس، مش وسط شغل) */
     var canAsk: () -> Boolean = { true }
 
-    init { cleanOld() }
+    init {
+        cleanOld()
+        loadState()   // updresume: زرار الإعدادات يقول «تثبيت»/«استكمال التحميل X%» من أول ما يفتح
+        if (svTag.isNotEmpty() && UpdVer.newer(svTag, curName(), curCode())) {
+            tag = svTag; apkUrl = svUrl; apkSize = svTotal; kind = if (svDone) 2 else 1
+        }
+    }
 
     // ---------------- النسخة ----------------
     fun curName(): String = try { act.packageManager.getPackageInfo(act.packageName, 0).versionName ?: "" } catch (t: Throwable) { "" }
@@ -2931,25 +2996,163 @@ class Upd(private val act: Activity) {
         return false
     }
 
+
+    // ---------------- updresume: حالة التنزيل المحفوظة في التنزيلات ----------------
+    private fun finalName(t: String) = "A2R-Link-" + t.replace(Regex("[^A-Za-z0-9._-]"), "") + ".apk"
+    private fun partName(t: String) = finalName(t) + ".part"
+    fun pct(): Int = if (svTotal > 0) ((svGot * 100) / svTotal).toInt().coerceIn(0, 100) else 0
+    fun buttonLabel(): String = when {
+        kind == 2 && svTag == tag -> "تثبيت"
+        kind == 1 && svTag == tag -> "استكمال التحميل " + pct() + "%"
+        else -> "دوّر على تحديث"
+    }
+    private fun canWriteDl(): Boolean = Build.VERSION.SDK_INT >= 29 || Perm.has(act, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+    private fun saveState() {
+        val e = Cfg.p.edit()
+        if (svTag.isEmpty()) { for (k in arrayOf("upd_tag", "upd_url", "upd_total", "upd_got", "upd_uri", "upd_path", "upd_name", "upd_etag", "upd_done")) e.remove(k) }
+        else e.putString("upd_tag", svTag).putString("upd_url", svUrl).putLong("upd_total", svTotal).putLong("upd_got", svGot)
+            .putString("upd_uri", svUri).putString("upd_path", svPath).putString("upd_name", svName)
+            .putString("upd_etag", svEtag).putBoolean("upd_done", svDone)
+        e.commit()
+    }
+    private fun loadState() {
+        if (svTag.isNotEmpty()) return
+        svTag = Cfg.p.getString("upd_tag", "") ?: ""; if (svTag.isEmpty()) return
+        svUrl = Cfg.p.getString("upd_url", "") ?: ""; svTotal = Cfg.p.getLong("upd_total", 0L); svGot = Cfg.p.getLong("upd_got", 0L)
+        svUri = Cfg.p.getString("upd_uri", "") ?: ""; svPath = Cfg.p.getString("upd_path", "") ?: ""
+        svName = Cfg.p.getString("upd_name", "") ?: partName(svTag); svEtag = Cfg.p.getString("upd_etag", "") ?: ""
+        svDone = Cfg.p.getBoolean("upd_done", false)
+    }
+    private fun targetSize(): Long = try {
+        when {
+            svUri.isNotEmpty() -> act.contentResolver.openFileDescriptor(Uri.parse(svUri), "r")?.use { it.statSize } ?: -1L
+            svPath.isNotEmpty() -> { val f = File(svPath); if (f.isFile) f.length() else -1L }
+            else -> -1L
+        }
+    } catch (x: Throwable) { -1L }
+    private fun deleteSaved() {
+        loadState()
+        try { if (svUri.isNotEmpty()) act.contentResolver.delete(Uri.parse(svUri), null, null) } catch (x: Throwable) {}
+        try { if (svPath.isNotEmpty()) File(svPath).delete() } catch (x: Throwable) {}
+        svTag = ""; svUrl = ""; svTotal = 0; svGot = 0; svUri = ""; svPath = ""; svName = ""; svEtag = ""; svDone = false
+        kind = 0; readyFile = null; saveState()
+    }
+    private fun createTarget(): Boolean { return try {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val v = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, svName); put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS); put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            val u = act.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: return false
+            svUri = u.toString(); svPath = ""
+            try { act.contentResolver.query(u, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use { q -> if (q.moveToFirst()) svName = q.getString(0) ?: svName } } catch (x: Throwable) {}
+        } else {
+            val d = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS); d.mkdirs()
+            var f = File(d, svName); var k = 1
+            while (f.exists() && k < 100) { f = File(d, partName(svTag).removeSuffix(".apk.part") + " (" + k + ").apk.part"); k++ }
+            if (!f.createNewFile() && !f.isFile) return false
+            svPath = f.absolutePath; svUri = ""; svName = f.name
+        }
+        saveState(); true
+    } catch (x: Throwable) { false } }
+    private fun openAppend(off: Long): OutputStream {
+        if (svUri.isNotEmpty()) {
+            val pfd = act.contentResolver.openFileDescriptor(Uri.parse(svUri), "rw") ?: throw java.io.IOException("no_fd")
+            val fos = FileOutputStream(pfd.fileDescriptor)
+            try { val ch = fos.channel; if (ch.size() > off) ch.truncate(off); ch.position(off) }
+            catch (t: Throwable) { try { fos.close(); pfd.close() } catch (x: Throwable) {}; throw t }
+            return object : OutputStream() {
+                override fun write(b: Int) { fos.write(b) }
+                override fun write(b: ByteArray, o: Int, l: Int) { fos.write(b, o, l) }
+                override fun flush() { fos.flush() }
+                override fun close() { try { fos.close() } finally { try { pfd.close() } catch (x: Throwable) {} } }
+            }
+        }
+        val raf = RandomAccessFile(File(svPath), "rw")
+        try { raf.setLength(off); raf.seek(off) } catch (t: Throwable) { raf.close(); throw t }
+        return object : OutputStream() {
+            override fun write(b: Int) { raf.write(b) }
+            override fun write(b: ByteArray, o: Int, l: Int) { raf.write(b, o, l) }
+            override fun close() { raf.close() }
+        }
+    }
+    private fun finishName() {
+        val want = finalName(svTag)
+        try {
+            if (svUri.isNotEmpty()) {
+                val v = ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, want); put(MediaStore.MediaColumns.MIME_TYPE, MIME); put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                if (act.contentResolver.update(Uri.parse(svUri), v, null, null) > 0) svName = want
+                try { act.contentResolver.query(Uri.parse(svUri), arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use { q -> if (q.moveToFirst()) svName = q.getString(0) ?: svName } } catch (x: Throwable) {}
+            } else if (svPath.isNotEmpty()) {
+                val f = File(svPath); var dst = File(f.parentFile, want); var k = 1
+                while (dst.exists() && dst.absolutePath != f.absolutePath && k < 100) { dst = File(f.parentFile, finalName(svTag).removeSuffix(".apk") + " (" + k + ").apk"); k++ }
+                if (f.absolutePath != dst.absolutePath && f.renameTo(dst)) { svPath = dst.absolutePath; svName = dst.name }
+                try { android.media.MediaScannerConnection.scanFile(act, arrayOf(svPath), arrayOf(MIME), null) } catch (x: Throwable) {}
+            }
+        } catch (x: Throwable) {}
+        svDone = true; saveState()
+    }
+    private fun cacheCopy(): File? = try {
+        if (svPath.isNotEmpty()) { val f = File(svPath); if (f.isFile) f else null }
+        else {
+            val out = File(dlDir(), finalName(svTag))
+            val inp = act.contentResolver.openInputStream(Uri.parse(svUri)) ?: return null
+            inp.use { i -> FileOutputStream(out).use { o -> i.copyTo(o, 1 shl 16) } }
+            out
+        }
+    } catch (x: Throwable) { null }
+    /** عند الرجوع: كامل متفحص (2) / ناقص (1) / مفيش (0). في الخلفية بس */
+    private fun restore(): Int {
+        loadState()
+        if (svTag.isEmpty()) { kind = 0; return 0 }
+        if (!UpdVer.newer(svTag, curName(), curCode())) { deleteSaved(); return 0 }
+        var size = targetSize()
+        if (size < 0) {
+            if (Build.VERSION.SDK_INT in 23..28 && !canWriteDl()) { kind = 1; return 1 }
+            deleteSaved(); return 0
+        }
+        if (svTotal > 0 && size > svTotal) { deleteSaved(); return 0 }
+        svGot = size
+        if (svDone || (svTotal > 0 && size == svTotal)) {
+            if (!svDone) finishName()
+            val f = cacheCopy()
+            if (f != null && validApk(f)) { readyFile = f; kind = 2; saveState(); return 2 }
+            deleteSaved(); return 0
+        }
+        kind = 1; saveState(); return 1
+    }
+    fun onPerm() {
+        if (!pendingDl) return
+        pendingDl = false
+        if (canWriteDl()) download() else toast("لازم تسمح بالتخزين علشان التحديث يتحفظ في التنزيلات ويكمل بعدين")
+    }
+
     // ---------------- الفحص ----------------
     /** manual = من زرار «دوّر على تحديث» في الإعدادات */
     fun check(manual: Boolean) {
         if (busy) { if (manual) toast("بيدوّر على تحديث…"); return }
         if (!manual && skip) return
-        if (!online()) { if (manual) toast("مفيش نت — جرّب تاني لما النت يشتغل"); return }
         busy = true
-        lastCheck = System.currentTimeMillis()
         if (manual) toast("بيدوّر على تحديث…")
         Thread({
-            val ok = fetchLatest()
-            val nw = ok && apkUrl != null && UpdVer.newer(tag, curName(), curCode())
+            val rst = restore()
+            var ok = false; var nw = false
+            if (online()) {
+                lastCheck = System.currentTimeMillis()
+                ok = fetchLatest()
+                nw = ok && apkUrl != null && UpdVer.newer(tag, curName(), curCode())
+            }
             act.runOnUiThread {
                 busy = false
                 if (act.isFinishing) return@runOnUiThread
-                if (nw) { if (manual || canAsk()) showDialog() }
-                else if (manual) {
-                    if (!ok) msg("مقدرتش أوصل لـ GitHub دلوقتي. جرّب تاني بعدين.")
-                    else msg("إنت على آخر نسخة v" + curName())
+                when {
+                    nw -> if (manual || canAsk()) showDialog()
+                    rst != 0 -> {
+                        tag = svTag; apkUrl = svUrl; apkSize = svTotal
+                        if (manual || canAsk()) showDialog()
+                    }
+                    manual && !ok -> msg("مقدرتش أوصل لـ GitHub دلوقتي. جرّب تاني بعدين.")
+                    manual -> msg("إنت على آخر نسخة v" + curName())
                 }
             }
         }, "a2r-upd").start()
@@ -2976,10 +3179,16 @@ class Upd(private val act: Activity) {
         val t = tag ?: return
         if (apkUrl == null || act.isFinishing) return
         try {
+            val same = svTag == t
             android.app.AlertDialog.Builder(act)
                 .setTitle("في تحديث جديد " + vTag(t) + " — حدّث دلوقتي")
-                .setMessage("بياناتك والربط مع A2R Home مش هيتمسحوا.\nإنت دلوقتي على v" + curName())
-                .setPositiveButton("حدّث") { _, _ -> download() }
+                .setMessage("بياناتك والربط مع A2R Home مش هيتمسحوا.\nإنت دلوقتي على v" + curName() +
+                    (if (same && kind == 2) "\nالتحديث نازل كامل في التنزيلات (" + svName + ")."
+                     else if (same && kind == 1) "\nنزل منه " + pct() + "% وموجود في التنزيلات (" + svName + ") — هنكمّل من مكان ما وقفنا."
+                     else "\nهيتحفظ في التنزيلات، ولو قفلت التطبيق تقدر تكمّل بعدين."))
+                .setPositiveButton(if (same && kind == 2) "تثبيت" else if (same && kind == 1) "استكمال التحميل " + pct() + "%" else "حدّث") { _, _ ->
+                    if (same && kind == 2) { val f = readyFile; if (f != null && f.exists()) install(f) else download() } else download()
+                }
                 .setNegativeButton("بعدين") { _, _ -> skip = true }
                 .setOnCancelListener { skip = true }
                 .show()
@@ -3009,53 +3218,111 @@ class Upd(private val act: Activity) {
     private fun download() {
         val url = apkUrl ?: return
         val tg = tag ?: return
+        if (Build.VERSION.SDK_INT in 23..28 && !canWriteDl()) {
+            pendingDl = true
+            try { act.requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 12) } catch (x: Throwable) { pendingDl = false }
+            return
+        }
         cancelDl = false
         val pd = android.app.ProgressDialog(act)
         pd.setTitle("بينزّل التحديث " + vTag(tg))
-        pd.setMessage("استنى لحد ما يخلص…")
+        pd.setMessage("بيتحفظ في التنزيلات — لو قفلت التطبيق أو وقف النت تقدر تكمّل من مكان ما وقف.")
         pd.setProgressStyle(android.app.ProgressDialog.STYLE_HORIZONTAL)
-        pd.isIndeterminate = apkSize <= 0
+        pd.isIndeterminate = apkSize <= 0 && svTotal <= 0
         pd.max = 100
+        if (svTag == tg && kind == 1) pd.progress = pct()
         pd.setCancelable(false)
         pd.setButton(android.content.DialogInterface.BUTTON_NEGATIVE, "إلغاء") { _, _ -> cancelDl = true }
         try { pd.show() } catch (x: Throwable) {}
         Thread({
-            val out = File(dlDir(), "A2R-Link-" + tg.replace(Regex("[^A-Za-z0-9._-]"), "") + ".apk")
-            var err: String? = null
-            var c: HttpURLConnection? = null
+            var err: String? = null; var out: File? = null
             try {
-                c = open(url)
-                c.instanceFollowRedirects = true
-                c.readTimeout = 30000
-                val code = c.responseCode
-                if (code != 200) throw Exception("HTTP $code")
-                var len = c.contentLength.toLong()
-                if (len <= 0) len = apkSize
-                var got = 0L; var lastP = -1
-                c.inputStream.use { ins ->
-                    java.io.FileOutputStream(out).use { os ->
-                        val b = ByteArray(32768)
-                        while (true) {
-                            val r = ins.read(b); if (r <= 0) break
-                            if (cancelDl) throw InterruptedException()
-                            os.write(b, 0, r); got += r
-                            if (len > 0) {
-                                val p = minOf(100L, got * 100 / len).toInt()
-                                if (p != lastP) { lastP = p; act.runOnUiThread { try { pd.isIndeterminate = false; pd.progress = p } catch (x: Throwable) {} } }
-                            }
-                        }
+                loadState()
+                if (svTag == tg && svDone && restore() == 2) out = readyFile
+                if (out == null) {
+                    if (svTag != tg) {
+                        if (svTag.isNotEmpty()) deleteSaved()
+                        svTag = tg; svUrl = url; svTotal = if (apkSize > 0) apkSize else 0L; svGot = 0
+                        svUri = ""; svPath = ""; svName = partName(tg); svEtag = ""; svDone = false
+                        if (!createTarget()) throw java.io.IOException("no_downloads")
                     }
+                    svUrl = url; if (apkSize > 0) svTotal = apkSize
+                    var off = targetSize().coerceAtLeast(0L)
+                    if (svTotal > 0 && off > svTotal) off = 0L
+                    svGot = off; kind = 1; saveState()
+                    var restarted = false
+                    while (true) {
+                        var u = url; var hops = 0; var c: HttpURLConnection? = null
+                        try {
+                            while (true) {
+                                c = open(u); c.instanceFollowRedirects = false; c.readTimeout = 30000
+                                if (off > 0) { c.setRequestProperty("Range", "bytes=" + off + "-"); if (svEtag.isNotEmpty()) c.setRequestProperty("If-Range", svEtag) }
+                                val code = c.responseCode
+                                if (code in 301..308 && hops < 6) {
+                                    val loc = c.getHeaderField("Location"); c.disconnect()
+                                    if (loc == null || !loc.startsWith("https://")) throw java.io.IOException("redirect")
+                                    u = loc; hops++; continue
+                                }
+                                break
+                            }
+                            val conn = c ?: throw java.io.IOException("conn")
+                            val code = conn.responseCode
+                            if (code == 416 && off > 0) {
+                                if (svTotal > 0 && off == svTotal) { svGot = off; break }
+                                if (!restarted) { restarted = true; off = 0L; continue }
+                                throw java.io.IOException("http416")
+                            }
+                            if (code != 200 && code != 206) throw java.io.IOException("HTTP $code")
+                            if (code == 206) {
+                                val m = Regex("bytes (\\d+)-(\\d+)/(\\d+|\\*)").find(conn.getHeaderField("Content-Range") ?: "")
+                                val startAt = m?.groupValues?.get(1)?.toLongOrNull() ?: -1L
+                                if (startAt != off) {
+                                    if (!restarted && off > 0) { restarted = true; off = 0L; continue }
+                                    throw java.io.IOException("range")
+                                }
+                                val tot = m?.groupValues?.get(3)?.toLongOrNull() ?: 0L
+                                if (tot > 0) svTotal = tot
+                            } else off = 0L
+                            conn.getHeaderField("ETag")?.let { svEtag = it }
+                            if (svTotal <= 0) { val len = conn.contentLength.toLong(); if (len > 0) svTotal = off + len }
+                            saveState()
+                            var got = off; var savedAt = got; var lastP = -1
+                            conn.inputStream.use { ins -> openAppend(off).use { os ->
+                                val b = ByteArray(32768)
+                                while (true) {
+                                    val r = ins.read(b); if (r <= 0) break
+                                    if (cancelDl) { svGot = got; saveState(); throw InterruptedException() }
+                                    os.write(b, 0, r); got += r; svGot = got
+                                    if (svTotal > 0) {
+                                        val pp = pct()
+                                        if (pp != lastP) { lastP = pp; act.runOnUiThread { try { pd.isIndeterminate = false; pd.progress = pp } catch (x: Throwable) {} } }
+                                    }
+                                    if (got - savedAt >= (1 shl 20)) { savedAt = got; saveState() }
+                                }
+                            } }
+                            svGot = got; saveState()
+                            if (svTotal > 0 && got != svTotal) throw java.io.IOException("size")
+                            if (svTotal <= 0) svTotal = got
+                            break
+                        } finally { try { c?.disconnect() } catch (x: Throwable) {} }
+                    }
+                    finishName()
+                    val f = cacheCopy() ?: throw java.io.IOException("copy")
+                    if (!validApk(f)) { deleteSaved(); throw java.io.IOException("apk") }
+                    readyFile = f; kind = 2; saveState(); out = f
                 }
-                if (len > 0 && got != len) throw Exception("size")
-                if (!validApk(out)) throw Exception("apk")
             } catch (ie: InterruptedException) { err = "cancel"
-            } catch (t: Throwable) { err = t.toString()
-            } finally { try { c?.disconnect() } catch (t: Throwable) {} }
-            val e = err
+            } catch (t: Throwable) { err = t.toString() }
+            val e = err; val done = out
             act.runOnUiThread {
                 try { pd.dismiss() } catch (x: Throwable) {}
-                if (e == null) { install(out); return@runOnUiThread }
-                out.delete()
+                if (e == null && done != null) { install(done); return@runOnUiThread }
+                if (svTag == tg && svGot > 0 && !svDone) {
+                    kind = 1
+                    toast(if (e == "cancel") "وقف عند " + pct() + "% — تقدر تكمّل بـ«استكمال التحميل»"
+                          else "التنزيل وقف عند " + pct() + "% — دوس «استكمال التحميل» وهنكمّل")
+                    return@runOnUiThread
+                }
                 if (e == "cancel") return@runOnUiThread
                 toast("التنزيل مكملش — هفتحلك لينك التحديث في المتصفح")
                 openBrowser(url)
@@ -3068,9 +3335,29 @@ class Upd(private val act: Activity) {
     private fun validApk(f: File): Boolean = try {
         if (f.length() < 100 * 1024) false
         else {
-            val pi = act.packageManager.getPackageArchiveInfo(f.absolutePath, 0)
+            val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES else PackageManager.GET_SIGNATURES
+            val pi = act.packageManager.getPackageArchiveInfo(f.absolutePath, flags)
             val code = if (pi == null) 0L else if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
-            pi != null && act.packageName == pi.packageName && code > curCode()
+            if (pi == null || act.packageName != pi.packageName || code <= curCode()) false
+            else {
+                fun certs(p: android.content.pm.PackageInfo?): Set<String> {
+                    if (p == null) return emptySet()
+                    var arr: Array<android.content.pm.Signature>? = null
+                    if (Build.VERSION.SDK_INT >= 28) try {
+                        val si = p.signingInfo
+                        if (si != null) arr = if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory
+                    } catch (x: Throwable) {}
+                    if (arr == null || arr.isEmpty()) @Suppress("DEPRECATION") { arr = p.signatures }
+                    val out = HashSet<String>()
+                    if (arr != null) for (sg in arr) try {
+                        out.add(java.security.MessageDigest.getInstance("SHA-256").digest(sg.toByteArray())
+                            .joinToString("") { String.format(Locale.ROOT, "%02x", it) })
+                    } catch (x: Throwable) {}
+                    return out
+                }
+                val a = certs(pi); val b = certs(try { act.packageManager.getPackageInfo(act.packageName, flags) } catch (x: Throwable) { null })
+                a.isEmpty() || b.isEmpty() || a.any { b.contains(it) }
+            }
         }
     } catch (t: Throwable) { false }
 
@@ -3547,7 +3834,7 @@ class MainActivity : Activity() {
         val uc = card()
         uc.addView(tv("التحديث", 15f, Color.WHITE, true))
         uc.addView(tv("النسخة اللي عندك: v" + (upd?.curName()?.ifEmpty { null } ?: VERSION), 13f, MUTED))
-        uc.addView(btn("دوّر على تحديث") { Prot.touch(); upd?.check(true) })
+        uc.addView(btn(upd?.buttonLabel() ?: "دوّر على تحديث") { Prot.touch(); upd?.check(true) })
         uc.addView(tv("بيسأل GitHub عن آخر نسخة بس. التثبيت دايمًا بيسألك الأول (شاشة التثبيت بتاعة أندرويد)، وبياناتك والربط مش بيتمسحوا.", 12.5f, MUTED))
         root.addView(uc)
     }
@@ -4656,7 +4943,7 @@ class MainActivity : Activity() {
 
     private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_SHORT).show()
 
-    override fun onRequestPermissionsResult(rc: Int, p: Array<out String>, g: IntArray) { build() }
+    override fun onRequestPermissionsResult(rc: Int, p: Array<out String>, g: IntArray) { upd?.onPerm(); build() }
 }
 
 /* A2R-ASSETS-BEGIN sha256=5f35190c72cd111a156688ede6002f8237aba9be97bacdab3d87861a5e296503 bytes=290731
