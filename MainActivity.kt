@@ -3211,7 +3211,64 @@ class Upd(private val act: Activity) {
     }
 
     @Volatile private var busy = false
-    private var skip = false          // «بعدين» = لحد الفتحة الجاية
+    // ✕ في الشريط: إخفاء للجلسة دي بس (زي A2R Contacts) — الملف والحالة
+    // بيفضلوا في التنزيلات، والشريط بيرجع مع فتح التطبيق تاني.
+    @Volatile private var dismissedTag: String? = null
+    @Volatile var downloading = false
+    @Volatile var bannerError: String? = null
+    /** الشاشة الرئيسية بترسم الشريط لما الحالة تتغير */
+    var onBannerChanged: (() -> Unit)? = null
+    private fun publishBanner() { act.runOnUiThread { onBannerChanged?.invoke() } }
+    val bannerTag: String? get() = tag
+    val bannerSame: Boolean get() = svTag == tag && tag != null
+    val bannerVisible: Boolean
+        get() = tag != null && apkUrl != null && dismissedTag != tag &&
+            UpdVer.newer(tag, curName(), curCode())
+    fun dismissBanner() { dismissedTag = tag; publishBanner() }
+    fun cancelDownload() { cancelDl = true }
+    fun bannerAction() {
+        val t = tag ?: return
+        if (downloading) return
+        dismissedTag = null
+        if (svTag == t && kind == 2) {
+            // التثبيت من الملف اللي نزل (من غير تنزيل تاني) + إعادة فحص
+            Thread({
+                val f = readyFile ?: cacheCopy()
+                if (f != null && f.exists() && validApk(f)) {
+                    readyFile = f; bannerError = null; publishBanner()
+                    act.runOnUiThread { install(f) }
+                } else {
+                    deleteSaved()
+                    bannerError = "الملف مش هيتسطب، نزّله تاني."
+                    publishBanner()
+                }
+            }, "a2r-upd-verify").start()
+        } else download()
+    }
+    fun bannerBrowser() { openBrowser(apkUrl ?: pageUrl ?: WEB) }
+    fun bannerTitle(): String {
+        val v = vTag(tag ?: "")
+        return when {
+            downloading -> "بينزّل التحديث $v… " + pct() + "% من الحجم"
+            svTag == tag && kind == 2 -> "التحديث $v اتنزل"
+            svTag == tag && kind == 1 -> "التحديث $v نزل منه " + pct() + "% وموجود في التنزيلات"
+            else -> "فيه نسخة جديدة $v"
+        }
+    }
+    fun bannerButton(): String = when {
+        svTag == tag && kind == 2 -> "تثبيت"
+        svTag == tag && kind == 1 -> "استكمال التحميل " + pct() + "%"
+        bannerError != null -> "حاول تاني"
+        else -> "تحديث"
+    }
+    fun bannerSizeLine(): String {
+        fun mb(b: Long): String = when {
+            b <= 0 -> "0 كيلو"
+            b >= 1024 * 1024 -> String.format(Locale.ROOT, "%.1f ميجا", b / (1024.0 * 1024.0))
+            else -> (b / 1024).toString() + " كيلو"
+        }
+        return if (svTotal > 0) mb(svGot) + " من " + mb(svTotal) else mb(svGot)
+    }
     private var lastCheck = 0L
     private var tag: String? = null; private var apkUrl: String? = null; private var pageUrl: String? = null
     private var apkSize = -1L
@@ -3444,12 +3501,17 @@ class Upd(private val act: Activity) {
     // ---------------- الفحص ----------------
     /** manual = من زرار «دوّر على تحديث» في الإعدادات */
     fun check(manual: Boolean) {
-        if (busy) { if (manual) toast("بيدوّر على تحديث…"); return }
-        if (!manual && skip) return
+        if (busy || downloading) { if (manual) toast("بيدوّر على تحديث…"); return }
+        if (manual) dismissedTag = null // «دوّر على تحديث» بيظهر الشريط من جديد
         busy = true
         if (manual) toast("بيدوّر على تحديث…")
         Thread({
+            // اللي نزل قبل كده الأول (حتى لو مفيش نت) — قبل سؤال GitHub، زي Contacts
             val rst = restore()
+            if (rst != 0) {
+                tag = svTag; apkUrl = svUrl; apkSize = svTotal
+                publishBanner()
+            }
             var ok = false; var nw = false
             if (online()) {
                 lastCheck = System.currentTimeMillis()
@@ -3460,13 +3522,20 @@ class Upd(private val act: Activity) {
                 busy = false
                 if (act.isFinishing) return@runOnUiThread
                 when {
-                    nw -> if (manual || canAsk()) showDialog()
+                    // أحدث من اللي نازلة = هي اللي بتتعرض في الشريط (القديمة
+                    // بتتمسح وقت ما تنزيل الجديدة يبدأ، زي Contacts)
+                    nw -> {
+                        bannerError = null; publishBanner()
+                        if (manual) toast("في تحديث " + vTag(tag ?: "") + " — هتلاقيه في الشاشة الرئيسية")
+                    }
                     rst != 0 -> {
                         tag = svTag; apkUrl = svUrl; apkSize = svTotal
-                        if (manual || canAsk()) showDialog()
+                        publishBanner()
+                        if (manual) toast("التحديث " + vTag(svTag) + " موجود في الشاشة الرئيسية")
                     }
                     manual && !ok -> msg("مقدرتش أوصل لـ GitHub دلوقتي. جرّب تاني بعدين.")
                     manual -> msg("إنت على آخر نسخة v" + curName())
+                    ok -> publishBanner() // اتثبّت خلاص: الشريط بيختفي
                 }
             }
         }, "a2r-upd").start()
@@ -3488,26 +3557,6 @@ class Upd(private val act: Activity) {
     }
 
     private fun vTag(t: String) = if (t.startsWith("v")) t else "v$t"
-
-    private fun showDialog() {
-        val t = tag ?: return
-        if (apkUrl == null || act.isFinishing) return
-        try {
-            val same = svTag == t
-            android.app.AlertDialog.Builder(act)
-                .setTitle("في تحديث جديد " + vTag(t) + " — حدّث دلوقتي")
-                .setMessage("بياناتك والربط مع A2R Home مش هيتمسحوا.\nإنت دلوقتي على v" + curName() +
-                    (if (same && kind == 2) "\nالتحديث نازل كامل في التنزيلات (" + svName + ")."
-                     else if (same && kind == 1) "\nنزل منه " + pct() + "% وموجود في التنزيلات (" + svName + ") — هنكمّل من مكان ما وقفنا."
-                     else "\nهيتحفظ في التنزيلات، ولو قفلت التطبيق تقدر تكمّل بعدين."))
-                .setPositiveButton(if (same && kind == 2) "تثبيت" else if (same && kind == 1) "استكمال التحميل " + pct() + "%" else "حدّث") { _, _ ->
-                    if (same && kind == 2) { val f = readyFile; if (f != null && f.exists()) install(f) else download() } else download()
-                }
-                .setNegativeButton("بعدين") { _, _ -> skip = true }
-                .setOnCancelListener { skip = true }
-                .show()
-        } catch (x: Throwable) {}
-    }
 
     private fun msg(m: String) {
         try { android.app.AlertDialog.Builder(act).setMessage(m).setPositiveButton("تمام", null).show() } catch (x: Throwable) { toast(m) }
@@ -3538,16 +3587,8 @@ class Upd(private val act: Activity) {
             return
         }
         cancelDl = false
-        val pd = android.app.ProgressDialog(act)
-        pd.setTitle("بينزّل التحديث " + vTag(tg))
-        pd.setMessage("بيتحفظ في التنزيلات — لو قفلت التطبيق أو وقف النت تقدر تكمّل من مكان ما وقف.")
-        pd.setProgressStyle(android.app.ProgressDialog.STYLE_HORIZONTAL)
-        pd.isIndeterminate = apkSize <= 0 && svTotal <= 0
-        pd.max = 100
-        if (svTag == tg && kind == 1) pd.progress = pct()
-        pd.setCancelable(false)
-        pd.setButton(android.content.DialogInterface.BUTTON_NEGATIVE, "إلغاء") { _, _ -> cancelDl = true }
-        try { pd.show() } catch (x: Throwable) {}
+        // التقدم والإلغاء في الشريط نفسه زي Contacts (مش ديالوج)
+        downloading = true; bannerError = null; publishBanner()
         Thread({
             var err: String? = null; var out: File? = null
             try {
@@ -3609,7 +3650,7 @@ class Upd(private val act: Activity) {
                                     os.write(b, 0, r); got += r; svGot = got
                                     if (svTotal > 0) {
                                         val pp = pct()
-                                        if (pp != lastP) { lastP = pp; act.runOnUiThread { try { pd.isIndeterminate = false; pd.progress = pp } catch (x: Throwable) {} } }
+                                        if (pp != lastP) { lastP = pp; publishBanner() }
                                     }
                                     if (got - savedAt >= (1 shl 20)) { savedAt = got; saveState() }
                                 }
@@ -3628,18 +3669,24 @@ class Upd(private val act: Activity) {
             } catch (ie: InterruptedException) { err = "cancel"
             } catch (t: Throwable) { err = t.toString() }
             val e = err; val done = out
+            downloading = false
             act.runOnUiThread {
-                try { pd.dismiss() } catch (x: Throwable) {}
-                if (e == null && done != null) { install(done); return@runOnUiThread }
-                if (svTag == tg && svGot > 0 && !svDone) {
-                    kind = 1
-                    toast(if (e == "cancel") "وقف عند " + pct() + "% — تقدر تكمّل بـ«استكمال التحميل»"
-                          else "التنزيل وقف عند " + pct() + "% — دوس «استكمال التحميل» وهنكمّل")
+                if (e == null && done != null) {
+                    // كامل ومتفحص: الشريط «اتنزل» + «تثبيت» وبيفتح التثبيت؛
+                    // لو ما اتثبّتش الشريط بيفضل لحد ما يتثبّت فعلاً
+                    bannerError = null; publishBanner(); install(done)
                     return@runOnUiThread
                 }
-                if (e == "cancel") return@runOnUiThread
-                toast("التنزيل مكملش — هفتحلك لينك التحديث في المتصفح")
-                openBrowser(url)
+                if (svTag == tg && svGot > 0 && !svDone) {
+                    kind = 1
+                    bannerError = if (e == "cancel") null
+                        else "التنزيل وقف عند " + pct() + "% — دوس «استكمال التحميل» وهنكمّل من مكان ما وقف."
+                    publishBanner()
+                    return@runOnUiThread
+                }
+                if (e == "cancel") { publishBanner(); return@runOnUiThread }
+                bannerError = "مش قادر ينزل التحديث، اتأكد من النت وجرّب تاني."
+                publishBanner()
             }
         }, "a2r-upd-dl").start()
     }
@@ -3680,7 +3727,8 @@ class Upd(private val act: Activity) {
             if (!f.exists()) { toast("ملف التحديث مش موجود — جرّب تاني"); return }
             if (Build.VERSION.SDK_INT >= 26 && !act.packageManager.canRequestPackageInstalls()) {
                 pendingInstall = f
-                toast("اسمح لـ A2R Link بتثبيت التحديثات وارجع")
+                bannerError = "اسمح للتطبيق إنه يسطّب من الشاشة اللي هتفتح، وبعدين دوس «تثبيت» تاني."
+                publishBanner()
                 act.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + act.packageName)))
                 return
             }
@@ -3697,8 +3745,8 @@ class Upd(private val act: Activity) {
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             act.startActivity(i)
         } catch (t: Throwable) {
-            toast("مقدرتش أفتح التثبيت — هفتحلك اللينك في المتصفح")
-            openBrowser(apkUrl ?: WEB)
+            bannerError = "التحديث اتنزل، بس التسطيب محتاج تسمح للتطبيق إنه يسطّب. دوس «تثبيت» تاني ووافق."
+            publishBanner()
         }
     }
 
@@ -3739,7 +3787,11 @@ class MainActivity : Activity() {
         setContentView(frame)
         handleXferIntent(intent)
         // تحديث: بيدوّر بهدوء مرة لما التطبيق يفتح، والسؤال بيظهر في الشاشة الرئيسية بس
-        upd = Upd(this).also { u -> u.canAsk = { page == 0 && !isFinishing }; u.onOpen() }
+        upd = Upd(this).also { u ->
+            u.canAsk = { page == 0 && !isFinishing }
+            u.onBannerChanged = { refreshUpdBanner() }
+            u.onOpen()
+        }
     }
 
     override fun onNewIntent(i: Intent?) { super.onNewIntent(i); handleXferIntent(i) }
@@ -3837,6 +3889,101 @@ class MainActivity : Activity() {
     // 1.5.2: الكارت بتاع كود الربط يظهر في الشاشة بس لحد أول ربط مع A2R Home — بعد كده من ⋮
     private fun showLinkCard(): Boolean = Cfg.tokens().length() == 0
 
+
+    private var updTitleView: TextView? = null
+    private var updBarView: android.widget.ProgressBar? = null
+    private var updSizeView: TextView? = null
+
+    /** أثناء التنزيل بنحدّث الشريط مكانه (من غير إعادة بناء الشاشة كلها) */
+    private fun refreshUpdBanner() {
+        if (page != 0 || isFinishing) return
+        val u = upd ?: return
+        val t = updTitleView
+        if (u.downloading && t != null && t.isAttachedToWindow) {
+            t.text = u.bannerTitle()
+            updBarView?.progress = u.pct()
+            updSizeView?.text = u.bannerSizeLine()
+            return
+        }
+        build()
+    }
+
+    private fun updBtn(t: String, filled: Boolean, on: () -> Unit): Button = Button(this).apply {
+        text = t; isAllCaps = false; textSize = 13f
+        setTextColor(if (filled) 0xFF1A1405.toInt() else GOLD)
+        background = GradientDrawable().apply {
+            setColor(if (filled) GOLD else 0x00000000); cornerRadius = dp(10).toFloat()
+        }
+        setPadding(dp(14), dp(6), dp(14), dp(6))
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        setOnClickListener { on() }
+    }
+
+    /** شريط التحديث زي Contacts: كامل «اتنزل»+«تثبيت»، ناقص «نزل منه X%»+
+     *  «استكمال التحميل X%»، جديد «فيه نسخة جديدة»+«تحديث»، و✕ للجلسة بس. */
+    private fun updBannerView(): View? {
+        val u = upd ?: return null
+        updTitleView = null; updBarView = null; updSizeView = null
+        if (!u.bannerVisible) return null
+        val box = LinearLayout(this); box.orientation = LinearLayout.VERTICAL
+        box.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        box.background = GradientDrawable().apply {
+            setColor(0x29E6B24A); cornerRadius = dp(12).toFloat()
+        }
+        box.setPadding(dp(14), dp(8), dp(8), dp(8))
+        box.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(10) }
+        val row = LinearLayout(this); row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        val icon = tv(if (u.downloading) "⬇" else if (u.bannerSame && u.kind == 2) "✓" else "↻", 15f, GOLD, true)
+        val title = tv(u.bannerTitle(), 12.5f, GOLD, true)
+        title.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        updTitleView = title
+        val close = TextView(this).apply {
+            text = "✕"; textSize = 15f; gravity = Gravity.CENTER
+            setTextColor(if (u.downloading) MUTED else GOLD)
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            // أثناء التنزيل ✕ مقفول (زي Contacts) — الإلغاء من زرار «إلغاء»
+            if (!u.downloading) setOnClickListener { u.dismissBanner() }
+        }
+        row.addView(icon); row.addView(title); row.addView(close)
+        box.addView(row)
+        if (u.downloading) {
+            val bar = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+            bar.max = 100; bar.progress = u.pct()
+            bar.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+            updBarView = bar
+            box.addView(bar)
+            val r2 = LinearLayout(this); r2.orientation = LinearLayout.HORIZONTAL
+            r2.gravity = Gravity.CENTER_VERTICAL
+            val size = tv(u.bannerSizeLine(), 11f, MUTED)
+            size.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            updSizeView = size
+            r2.addView(size)
+            r2.addView(updBtn("إلغاء", false) { u.cancelDownload() })
+            box.addView(r2)
+        } else {
+            val r2 = LinearLayout(this); r2.orientation = LinearLayout.HORIZONTAL
+            r2.gravity = Gravity.CENTER_VERTICAL
+            r2.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+            r2.addView(updBtn(u.bannerButton(), true) { u.bannerAction() })
+            // «فتح في المتصفح»: في الناقص دايمًا، وفي الكامل لو في خطأ (زي Contacts)
+            val partial = u.bannerSame && u.kind == 1
+            if (partial || u.bannerError != null) {
+                r2.addView(updBtn("فتح في المتصفح", false) { u.bannerBrowser() })
+            }
+            box.addView(r2)
+            u.bannerError?.let { box.addView(tv(it, 11f, MUTED)) }
+        }
+        return box
+    }
+
     private fun build() {
         live.clear(); radarView = null; nearbyBox = null
         if (page == 2) { showPick(); return }
@@ -3863,6 +4010,9 @@ class MainActivity : Activity() {
         val spacer = View(this); spacer.layoutParams = LinearLayout.LayoutParams(dp(44), 1)
         top.addView(spacer); top.addView(head); top.addView(more)
         root.addView(top)
+
+        // شريط التحديث الثابت في الشاشة الرئيسية (زي A2R Contacts)
+        updBannerView()?.let { root.addView(it) }
 
         // اسم الجهاز — يظهر أول مرة بس لحد ما يتسمى، بعد كده من ⋮ «تغيير الاسم»
         nameEdit = null
