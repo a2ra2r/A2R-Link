@@ -2,7 +2,8 @@
 // بيحسب استهلاك الجهاز ده (واي فاي / باقة، لكل يوم ولكل تطبيق) + وقت الشاشة + المواقع اللي اتفتحت في المتصفح،
 // وبيبعتهم لتطبيق A2R Home على واي فاي البيت بس (سيرفر صغير على بورت 47810 + كود ربط).
 // 1.5: نقل ملفات بين أجهزة A2R على نفس الواي فاي — عرض (اسم/حجم/مرسل) ← قبول/رفض ← النقل. المستلم بيتحفظ في Download/A2R.
-// مفيش VPN خالص، ومفيش أي اتصال بالإنترنت من التطبيق ده: بيرد بس على أجهزة الشبكة الداخلية.
+// VPN محلي اختياري لتحديد السرعة بس (مقفول افتراضيًا، بيتفعّل من Home أو الإعدادات) — الترافيك بيطلع من نفس الشبكة من غير سيرفر برّه.
+// مفيش أي اتصال بالإنترنت من التطبيق نفسه غير التحديث: بيرد بس على أجهزة الشبكة الداخلية.
 // 1.6: حماية — الإعدادات بكلمة سر (بتتعمل أول مرة تفتحها)، و«منع المسح» (مدير الجهاز) و«قفل صفحات الإعدادات» — كل واحدة بزرار لوحدها، مقفولين من الأول.
 // الأيقونة في آخر الملف (A2R-ASSETS) وملف build.yml بيطلعها وقت البناء.
 package com.a2r.link
@@ -39,6 +40,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.net.TrafficStats
+import android.net.VpnService
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -47,6 +49,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.Process
 import android.provider.MediaStore
@@ -71,6 +74,7 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.io.InputStream
@@ -89,7 +93,9 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Calendar
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.crypto.SecretKeyFactory
@@ -637,13 +643,16 @@ object Usage {
         // إجمالي الجهاز
         val tot = TrafficStats.getTotalRxBytes() + TrafficStats.getTotalTxBytes()
         val mob = TrafficStats.getMobileRxBytes() + TrafficStats.getMobileTxBytes()
+        val vpnTot = Speed.tunBytes(c)
         if (st.has("tot")) {
-            val dT = Pure.counterDelta(st.optLong("tot"), tot)
+            // عدّاد الجهاز بيحسب النفق + الشبكة الحقيقية مع بعض وقت الـVPN — نخصم النفق علشان ميتحسبش مرتين
+            val dVpn = if (st.has("vpn")) Pure.counterDelta(st.optLong("vpn"), vpnTot) else 0L
+            val dT = (Pure.counterDelta(st.optLong("tot"), tot) - dVpn).coerceAtLeast(0)
             val dM = Pure.counterDelta(st.optLong("mob"), mob)
             day.put("dm", day.optLong("dm") + dM)
             day.put("dw", day.optLong("dw") + (dT - dM).coerceAtLeast(0))
         }
-        st.put("tot", tot); st.put("mob", mob)
+        st.put("tot", tot); st.put("mob", mob); st.put("vpn", vpnTot)
         // لكل تطبيق: أندرويد 5/6 بس (من أندرويد 7 TrafficStats بيرجع للتطبيق نفسه بس — بنستخدم NetworkStatsManager)
         if (Build.VERSION.SDK_INT < 24) {
             val last = st.optJSONObject("uids") ?: JSONObject()
@@ -850,6 +859,7 @@ object Usage {
             .put("days", dayArr).put("apps", apps)
             .put("sites", Sites.since(sitesSince))
             .put("rules_h", run { Rules.load(); Rules.hash })
+            .also { Speed.putFields(it) }
     }
 }
 
@@ -2560,7 +2570,7 @@ object Server {
         }
     }
 
-    fun hello(): JSONObject = JSONObject().put("a2r", "link").put("name", Cfg.name).put("id", Cfg.id).put("port", HTTP_PORT).put("v", VERSION).put("xv", XP.XV).put("caps", XP.CAPS)
+    fun hello(): JSONObject = JSONObject().put("a2r", "link").put("name", Cfg.name).put("id", Cfg.id).put("port", HTTP_PORT).put("v", VERSION).put("xv", XP.XV).put("caps", XP.CAPS).put("speedLimitCap", true)
 
     private fun handle(c: Context, k: Socket) {
         k.soTimeout = 15000
@@ -2595,14 +2605,27 @@ object Server {
                 val days = q["days"]?.toIntOrNull() ?: 31
                 val since = q["since"]?.toLongOrNull() ?: 0L
                 lastPull = System.currentTimeMillis(); lastPuller = ip
+                if (Speed.on && !Speed.running) Speed.kick(c) // طلب محفوظ مستني: جرّب تاني مع كل سحب
                 send(o, 200, Usage.report(c, days, since))
+            }
+            // تحديد السرعة من A2R Home (بتوكن الاقتران زي باقي القناة): الأرقام ميجابت/ثانية و0 = من غير حد
+            path == "/speedlimit" && method == "POST" -> {
+                val j = try { JSONObject(String(body, Charsets.UTF_8)) } catch (e: Exception) { null }
+                if (j == null) send(o, 400, JSONObject().put("error", "bad_json"))
+                else send(o, 200, Speed.fromHome(c, j))
             }
             path == "/rules" && method == "POST" -> {
                 val j = try { JSONObject(String(body, Charsets.UTF_8)) } catch (e: Exception) { null }
                 if (j == null) send(o, 400, JSONObject().put("error", "bad_json"))
-                else { Rules.load(); val h = Rules.apply(j); send(o, 200, JSONObject().put("ok", true).put("h", h).put("access", Perm.access(c))) }
+                else {
+                    Rules.load()
+                    // جسم فيه حقول سرعة بس ميمسحش قواعد الحظر
+                    val h = if (j.has("sites") || j.has("apps") || j.has("fbv") || j.has("h")) Rules.apply(j) else Rules.hash
+                    if (j.has("speedLimitOn") || j.has("downMbps") || j.has("upMbps")) Speed.fromHome(c, j)
+                    send(o, 200, Speed.putFields(JSONObject().put("ok", true).put("h", h).put("access", Perm.access(c))))
+                }
             }
-            path == "/rules" -> { Rules.load(); send(o, 200, Rules.json().put("access", Perm.access(c))) }
+            path == "/rules" -> { Rules.load(); send(o, 200, Speed.putFields(Rules.json().put("access", Perm.access(c)))) }
             path == "/apps" -> send(o, 200, InstalledApps.list(c))
             path == "/appicons" -> send(o, 200, JSONObject().put("icons", InstalledApps.icons(c, (q["p"] ?: "").split(',').map { it.trim() }.filter { it.isNotEmpty() })))
             path == "/unpair" && method == "POST" -> { Cfg.removeToken(headers["x-a2r-token"] ?: ""); send(o, 200, JSONObject().put("ok", true)) }
@@ -2700,7 +2723,7 @@ class LinkService : Service() {
     private var pkgRx: BroadcastReceiver? = null
     private val tick = object : Runnable {
         override fun run() {
-            Thread { try { Usage.snapshot(this@LinkService) } catch (e: Exception) {}; dailyPrune(); try { Xfer.init(this@LinkService); Xfer.store.purge() } catch (e: Exception) {} }.start()
+            Thread { try { Usage.snapshot(this@LinkService) } catch (e: Exception) {}; dailyPrune(); try { Xfer.init(this@LinkService); Xfer.store.purge() } catch (e: Exception) {}; try { if (Speed.on && !Speed.running) Speed.kick(this@LinkService) } catch (e: Exception) {} }.start()
             h.postDelayed(this, 15 * 60_000L)
         }
     }
@@ -2714,6 +2737,7 @@ class LinkService : Service() {
         goForeground()
         Xfer.init(this)
         Server.start(this)
+        Speed.kick(this) // تحديد سرعة محفوظ والإذن موجود: يشتغل لوحده بعد الريستارت/القفل
         try {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             mlock = wm.createMulticastLock("a2r-link").apply { setReferenceCounted(false); acquire() }
@@ -2906,7 +2930,7 @@ class XferService : Service() {
 }
 
 class BootReceiver : BroadcastReceiver() {
-    override fun onReceive(c: Context, i: Intent) { CrashLog.install(c); Cfg.init(c); LinkService.start(c) }
+    override fun onReceive(c: Context, i: Intent) { CrashLog.install(c); Cfg.init(c); LinkService.start(c); Speed.kick(c) }
 }
 
 // ====================== المواقع: قراءة شريط العنوان في المتصفحات بس ======================
@@ -3064,6 +3088,762 @@ class SiteService : AccessibilityService() {
             for (k in 0 until n.childCount) { val ch = try { n.getChild(k) } catch (x: Exception) { null }; if (ch != null) q.add(ch) }
         }
         return false
+    }
+}
+
+// ====================== تحديد السرعة: VPN محلي اختياري (مقفول افتراضيًا) ======================
+// أحمد وافق: VPN محلي في Link لو احتاجه، مقفول من الأول، يتفعّل من A2R Home للجهاز ده بس
+// (POST /speedlimit بتوكن الاقتران) أو يدويًا من إعدادات Link، ويحدد التنزيل والرفع (ميجابت/ثانية، 0 = من غير حد).
+// الترافيك بيعدّي جوه الجهاز نفسه وبيطلع من نفس الشبكة بسوكيتات محمية — مفيش سيرفر برّه ومفيش تشفير.
+// Link نفسه (وHome لو على نفس الجهاز) برّه الـVPN: الربط ونقل الملفات والتحديث مبيتحددوش ومبيتكسروش.
+// أول تفعيل بس النظام بيسأل إذن VPN. لو الطلب جه من Home والجهاز مقفول/مش في الواجهة: بيتحفظ
+// وبيظهر إشعار واضح، وبيتطبق أول ما Link يتفتح (أو على طول لو الإذن موجود أصلًا).
+
+/** Token bucket: بيحدد البايتات/ثانية. 0 = من غير حد. النوم برّه القفل علشان باقي الخيوط متقفش */
+class TokenBucket {
+    @Volatile private var bps = 0L
+    private var tokens = 0.0
+    private var lastNs = System.nanoTime()
+
+    fun setMbps(m: Double) {
+        synchronized(this) {
+            bps = if (m <= 0.0) 0L else (m * 1_000_000.0 / 8.0).toLong().coerceAtLeast(1024L)
+            tokens = minOf(tokens, burst())
+            lastNs = System.nanoTime()
+        }
+    }
+
+    private fun burst(): Double = if (bps <= 0) 0.0 else (bps / 4.0).coerceIn(4096.0, 65536.0)
+
+    fun acquire(n: Int) {
+        if (bps <= 0 || n <= 0) return
+        while (true) {
+            val waitMs: Long
+            synchronized(this) {
+                val now = System.nanoTime()
+                tokens = minOf(burst(), tokens + (now - lastNs) / 1e9 * bps)
+                lastNs = now
+                if (tokens >= n) { tokens -= n; return }
+                waitMs = (((n - tokens) / bps) * 1000.0).toLong().coerceIn(1L, 1000L)
+            }
+            try { Thread.sleep(waitMs) } catch (e: InterruptedException) { return }
+        }
+    }
+}
+
+/** منطق باكتات صافي (من غير أندرويد — عليه اختبار محلي): قراية/بناء IPv4+IPv6 وTCP/UDP checksums */
+object VpnPure {
+    class Pkt(val v: Int, val proto: Int, val src: ByteArray, val dst: ByteArray,
+              val buf: ByteArray, val off: Int, val len: Int)
+
+    fun u16(b: ByteArray, o: Int): Int = ((b[o].toInt() and 0xFF) shl 8) or (b[o + 1].toInt() and 0xFF)
+    fun u32(b: ByteArray, o: Int): Long =
+        ((b[o].toLong() and 0xFF) shl 24) or ((b[o + 1].toLong() and 0xFF) shl 16) or
+        ((b[o + 2].toLong() and 0xFF) shl 8) or (b[o + 3].toLong() and 0xFF)
+    fun p16(b: ByteArray, o: Int, v: Int) { b[o] = (v shr 8).toByte(); b[o + 1] = v.toByte() }
+    fun p32(b: ByteArray, o: Int, v: Long) {
+        b[o] = (v shr 24).toByte(); b[o + 1] = (v shr 16).toByte(); b[o + 2] = (v shr 8).toByte(); b[o + 3] = v.toByte()
+    }
+
+    /** باكت من النفق → أجزاؤها، أو null لو مش TCP/UDP أو متجزأة (fragments بتتساب) */
+    fun parse(buf: ByteArray, len: Int): Pkt? {
+        if (len < 20) return null
+        return when (buf[0].toInt() shr 4 and 0xF) {
+            4 -> {
+                val ihl = (buf[0].toInt() and 0xF) * 4
+                if (ihl < 20 || len < ihl) return null
+                val total = u16(buf, 2)
+                if (total < ihl || total > len) return null
+                val frag = u16(buf, 6)
+                if (frag and 0x3FFF != 0) return null // MF أو offset: تجزئة
+                val proto = buf[9].toInt() and 0xFF
+                if (proto != 6 && proto != 17) return null
+                Pkt(4, proto, buf.copyOfRange(12, 16), buf.copyOfRange(16, 20), buf, ihl, total - ihl)
+            }
+            6 -> {
+                if (len < 40) return null
+                val plen = u16(buf, 4)
+                if (40 + plen > len) return null
+                var next = buf[6].toInt() and 0xFF
+                var off = 40
+                val end = 40 + plen
+                while (next == 0 || next == 43 || next == 60) { // hop-by-hop / routing / dest options
+                    if (off + 2 > end) return null
+                    val nh = buf[off].toInt() and 0xFF
+                    val extLen = ((buf[off + 1].toInt() and 0xFF) + 1) * 8
+                    off += extLen; next = nh
+                    if (off > end) return null
+                }
+                if (next != 6 && next != 17) return null
+                Pkt(6, next, buf.copyOfRange(8, 24), buf.copyOfRange(24, 40), buf, off, end - off)
+            }
+            else -> null
+        }
+    }
+
+    private fun sum(b: ByteArray, off: Int, len: Int, init: Long): Long {
+        var s = init; var i = off; val end = off + len
+        while (i + 1 < end) { s += u16(b, i); i += 2 }
+        if (i < end) s += (b[i].toInt() and 0xFF) shl 8
+        while (s shr 16 != 0L) s = (s and 0xFFFF) + (s shr 16)
+        return s
+    }
+
+    /** باكت كاملة راجعة للنفق: seg = TCP/UDP segment والـchecksum بتاعه صفر، وبيتحسب هنا */
+    fun build(v: Int, proto: Int, src: ByteArray, dst: ByteArray, seg: ByteArray): ByteArray {
+        val headLen = if (v == 4) 20 else 40
+        val out = ByteArray(headLen + seg.size)
+        if (v == 4) {
+            out[0] = 0x45; p16(out, 2, out.size); p16(out, 4, 0); p16(out, 6, 0x4000) // DF
+            out[8] = 64; out[9] = proto.toByte()
+            System.arraycopy(src, 0, out, 12, 4); System.arraycopy(dst, 0, out, 16, 4)
+            p16(out, 10, (sum(out, 0, 20, 0).inv() and 0xFFFF).toInt())
+        } else {
+            out[0] = 0x60; p16(out, 4, seg.size); out[6] = proto.toByte(); out[7] = 64
+            System.arraycopy(src, 0, out, 8, 16); System.arraycopy(dst, 0, out, 24, 16)
+        }
+        System.arraycopy(seg, 0, out, headLen, seg.size)
+        // pseudo-header + segment
+        var s = 0L
+        s = sum(src, 0, src.size, s); s = sum(dst, 0, dst.size, s)
+        s += proto + seg.size
+        s = sum(out, headLen, seg.size, s)
+        var ck = (s.inv() and 0xFFFF).toInt()
+        if (proto == 17 && ck == 0) ck = 0xFFFF
+        p16(out, headLen + if (proto == 6) 16 else 6, ck)
+        return out
+    }
+
+    fun hex(b: ByteArray): String = b.joinToString("") { String.format(Locale.ROOT, "%02x", it) }
+
+    /**
+     * مسارات الإنترنت العام بس (IPv4): الشبكة المحلية (راوتر/طابعات/أجهزة البيت) برّه الـVPN
+     * فلا بتتحدد ولا بتتكسر، والتحديد على النت بس. بيرجع (عنوان، prefix).
+     */
+    fun publicRoutesV4(): List<Pair<String, Int>> {
+        fun ip(a: Int, b: Int, c: Int, d: Int): Long =
+            (a.toLong() shl 24) or (b.toLong() shl 16) or (c.toLong() shl 8) or d.toLong()
+        val priv = listOf(
+            ip(0,0,0,0) to 8, ip(10,0,0,0) to 8, ip(100,64,0,0) to 10, ip(127,0,0,0) to 8,
+            ip(169,254,0,0) to 16, ip(172,16,0,0) to 12, ip(192,0,0,0) to 24, ip(192,0,2,0) to 24,
+            ip(192,88,99,0) to 24, ip(192,168,0,0) to 16, ip(198,18,0,0) to 15,
+            ip(198,51,100,0) to 24, ip(203,0,113,0) to 24, ip(224,0,0,0) to 4, ip(240,0,0,0) to 4
+        )
+        var ranges = listOf(0L to 0xFFFFFFFFL)
+        for ((base, prefix) in priv) {
+            val end = base + (1L shl (32 - prefix)) - 1
+            val out = ArrayList<Pair<Long, Long>>()
+            for ((a, b) in ranges) {
+                if (end < a || base > b) { out.add(a to b); continue }
+                if (a < base) out.add(a to base - 1)
+                if (end < b) out.add(end + 1 to b)
+            }
+            ranges = out
+        }
+        val routes = ArrayList<Pair<String, Int>>()
+        for ((a0, b) in ranges) {
+            var a = a0
+            while (a <= b) {
+                var size = 1L
+                while (a % (size * 2) == 0L && a + size * 2 - 1 <= b) size *= 2
+                var bits = 0; var t = size
+                while (t > 1) { t = t shr 1; bits++ }
+                routes.add(((a shr 24) and 255).toString() + "." + ((a shr 16) and 255) + "." +
+                    ((a shr 8) and 255) + "." + (a and 255) to 32 - bits)
+                a += size
+            }
+        }
+        return routes
+    }
+}
+
+object Speed {
+    const val CH = "speed"
+    const val NID_ASK = 4711
+    const val NID_RUN = 4712
+    @Volatile var running = false          // الـVPN شغال فعليًا دلوقتي (speedVpnOn)
+    @Volatile private var tunTotal = -1L   // إجمالي بايتات النفق من أول مرة (لخصمها من عدّاد الجهاز)
+    @Volatile private var tunSavedAt = 0L
+
+    val on: Boolean get() = Cfg.p.getBoolean("sl_on", false)
+    val down: Double get() = Cfg.p.getFloat("sl_down", 0f).toDouble()
+    val up: Double get() = Cfg.p.getFloat("sl_up", 0f).toDouble()
+    val pending: Boolean get() = Cfg.p.getBoolean("sl_pending", false)
+    val src: String get() = Cfg.p.getString("sl_src", "") ?: ""
+    val at: Long get() = Cfg.p.getLong("sl_at", 0L)
+
+    fun fmt(m: Double): String = when {
+        m <= 0.0 -> "من غير حد"
+        m == m.toLong().toDouble() -> "${m.toLong()} ميجا"
+        else -> String.format(Locale.ROOT, "%.2f", m).trimEnd('0').trimEnd('.') + " ميجا"
+    }
+
+    fun ratesTxt(): String = "تنزيل " + fmt(down) + " • رفع " + fmt(up)
+
+    /** الحقول الأربعة اللي Home بيقراها (في رد /speedlimit وفي /usage) */
+    fun putFields(o: JSONObject): JSONObject = o
+        .put("speedLimitOn", on)
+        .put("downMbps", Math.round(down * 1000.0) / 1000.0)
+        .put("upMbps", Math.round(up * 1000.0) / 1000.0)
+        .put("speedVpnOn", running)
+
+    fun prepare(c: Context): Intent? = try { VpnService.prepare(c) } catch (e: Exception) { null }
+
+    private fun clamp(m: Double): Double = if (m.isNaN() || m.isInfinite() || m < 0.0) 0.0 else minOf(m, 1000.0)
+
+    /**
+     * تطبيق طلب (من Home أو يدوي). null = سيب القيمة زي ما هي.
+     * بيتحفظ بـcommit قبل الرد، ولو الإذن ناقص بيبقى pending + إشعار — مبيفشلش بصمت.
+     */
+    fun apply(c: Context, wantOn: Boolean?, wantDown: Double?, wantUp: Double?, from: String): JSONObject {
+        Cfg.init(c)
+        val nOn = wantOn ?: on
+        val nDown = clamp(wantDown ?: down)
+        val nUp = clamp(wantUp ?: up)
+        val changed = nOn != on || nDown != down || nUp != up
+        val e = Cfg.p.edit()
+        e.putBoolean("sl_on", nOn).putFloat("sl_down", nDown.toFloat()).putFloat("sl_up", nUp.toFloat())
+            .putString("sl_src", from)
+        if (changed) e.putLong("sl_at", System.currentTimeMillis())
+        if (!nOn) e.putBoolean("sl_pending", false)
+        e.commit()
+        kick(c, notifyIfPending = changed)
+        Ui.changed()
+        return putFields(JSONObject().put("ok", true))
+    }
+
+    /** جسم POST /speedlimit من Home: {"speedLimitOn":..,"downMbps":..,"upMbps":..,"t":..} */
+    fun fromHome(c: Context, j: JSONObject): JSONObject {
+        val wantOn = if (j.has("speedLimitOn")) j.optBoolean("speedLimitOn", false) else null
+        val wantDown = if (j.has("downMbps")) j.optDouble("downMbps", Double.NaN) else null
+        val wantUp = if (j.has("upMbps")) j.optDouble("upMbps", Double.NaN) else null
+        return apply(c, wantOn, wantDown, wantUp, "home")
+    }
+
+    /**
+     * تشغيل/إيقاف فعلي حسب الحالة المحفوظة. الإذن ناقص أو النظام رفض التشغيل من الخلفية
+     * = pending محفوظ + إشعار واضح، وبيتجرّب تاني أول ما Link يتفتح / مع كل سحب من Home.
+     */
+    fun kick(c: Context, notifyIfPending: Boolean = false) {
+        Cfg.init(c)
+        if (!on) {
+            if (running) try { c.stopService(Intent(c, LinkVpnService::class.java)) } catch (e: Exception) {}
+            return
+        }
+        if (prepare(c) != null) {
+            Cfg.p.edit().putBoolean("sl_pending", true).apply()
+            if (notifyIfPending) notifyAsk(c)
+            return
+        }
+        Cfg.p.edit().putBoolean("sl_pending", false).apply()
+        val inst = LinkVpnService.instance
+        if (running && inst != null) { inst.updateRates(); return }
+        val i = Intent(c, LinkVpnService::class.java).setAction("apply")
+        try {
+            if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i) else c.startService(i)
+        } catch (e: Exception) {
+            // أندرويد رفض التشغيل من الخلفية: الطلب محفوظ وهيتطبق أول ما Link يتفتح
+            Cfg.p.edit().putBoolean("sl_pending", true).apply()
+            if (notifyIfPending) notifyAsk(c, background = true)
+        }
+    }
+
+    /** النظام قفل الـVPN (اتقفل من الإعدادات أو تطبيق VPN تاني اشتغل) — منقاومش، بس نبلّغ */
+    fun revoked(c: Context) {
+        Cfg.init(c)
+        if (!on) return
+        Cfg.p.edit().putBoolean("sl_pending", true).apply()
+        notifyAsk(c, revoked = true)
+        Ui.changed()
+    }
+
+    private fun ensureChannel(c: Context) {
+        if (Build.VERSION.SDK_INT < 26) return
+        val nm = c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (nm.getNotificationChannel(CH) == null)
+            nm.createNotificationChannel(NotificationChannel(CH, "تحديد السرعة", NotificationManager.IMPORTANCE_HIGH).apply { setShowBadge(false) })
+    }
+
+    fun notifyAsk(c: Context, background: Boolean = false, revoked: Boolean = false) {
+        try {
+            ensureChannel(c)
+            val pi = PendingIntent.getActivity(c, 7,
+                Intent(c, MainActivity::class.java).setAction("speed_ask").putExtra("speed_ask", 1)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0))
+            @Suppress("DEPRECATION")
+            val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(c, CH) else Notification.Builder(c).setPriority(Notification.PRIORITY_HIGH)
+            val why = when {
+                revoked -> "تحديد السرعة اتقفل من النظام (أو تطبيق VPN تاني اشتغل). دوس هنا علشان تشغّله تاني."
+                background -> "اتطلب تحديد سرعة الجهاز ده (" + ratesTxt() + ") وهيتطبق أول ما تفتح A2R Link. دوس هنا."
+                else -> "اتطلب تحديد سرعة الجهاز ده (" + ratesTxt() + "). دوس هنا ووافق على إذن الـVPN المحلي علشان يشتغل."
+            }
+            val n = b.setSmallIcon(c.resources.getIdentifier("ic_stat", "drawable", c.packageName))
+                .setContentTitle("تحديد السرعة مستني موافقتك")
+                .setContentText(why).setStyle(Notification.BigTextStyle().bigText(why))
+                .setContentIntent(pi).setAutoCancel(false).setOngoing(true).build()
+            (c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(NID_ASK, n)
+        } catch (e: Exception) {}
+    }
+
+    fun clearAsk(c: Context) {
+        try { (c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NID_ASK) } catch (e: Exception) {}
+    }
+
+    // ---- بايتات النفق: عدّاد الجهاز بيحسب النفق + الشبكة الحقيقية، فبنخصم النفق من الإجمالي ----
+    fun tunBytes(c: Context): Long {
+        Cfg.init(c)
+        if (tunTotal < 0) tunTotal = Cfg.p.getLong("sl_tun_total", 0L)
+        return tunTotal
+    }
+
+    fun addTun(c: Context, n: Int) {
+        if (n <= 0) return
+        tunBytes(c)
+        tunTotal += n
+        val now = System.currentTimeMillis()
+        if (now - tunSavedAt > 5000) { tunSavedAt = now; Cfg.p.edit().putLong("sl_tun_total", tunTotal).apply() }
+    }
+
+    fun saveTun(c: Context) {
+        Cfg.init(c)
+        if (tunTotal >= 0) Cfg.p.edit().putLong("sl_tun_total", tunTotal).commit()
+    }
+}
+
+/** خدمة الـVPN المحلي: تمرير TCP/UDP حقيقي من النفق بسوكيتات محمية + تحديد سرعة الاتجاهين */
+class LinkVpnService : VpnService() {
+    companion object { @Volatile var instance: LinkVpnService? = null }
+    fun updateRates() { downBucket.setMbps(Speed.down); upBucket.setMbps(Speed.up); goForeground() }
+    private val downBucket = TokenBucket()
+    private val upBucket = TokenBucket()
+    @Volatile private var tun: ParcelFileDescriptor? = null
+    @Volatile private var engineOn = false
+    private val tunWriteLock = Any()
+    private var tunOut: FileOutputStream? = null
+    private val tcpFlows = ConcurrentHashMap<String, TcpFlow>()
+    private val udpFlows = ConcurrentHashMap<String, UdpFlow>()
+    private val pool = Executors.newCachedThreadPool { r -> Thread(r, "a2r-vpn").apply { isDaemon = true } }
+    private val rnd = SecureRandom()
+
+    private class TcpFlow(
+        val key: String, val v: Int, val cIp: ByteArray, val cPort: Int,
+        val sIp: ByteArray, val sPort: Int
+    ) {
+        val sock = Socket()
+        @Volatile var closed = false
+        @Volatile var established = false
+        var clientIsn = 0L
+        var expectSeq = 0L            // اللي جاي من العميل بعده (بيتقدم مع الحجز في الطابور)
+        var writtenSeq = 0L           // اللي اتكتب فعلًا للسيرفر (ده اللي بنعمل عليه ACK)
+        var serverSeq = 0L            // اللي هنبعته للعميل بعده
+        @Volatile var clientAcked = 0L
+        @Volatile var clientWindow = 65535L
+        var clientWscale = 0
+        var clientMss = 1460
+        @Volatile var finFromClient = false
+        @Volatile var finToClient = false
+        @Volatile var lastActive = System.currentTimeMillis()
+        val queue = LinkedBlockingQueue<ByteArray?>()
+        val queuedBytes = java.util.concurrent.atomic.AtomicInteger(0)
+        val lock = Object()
+    }
+
+    private class UdpFlow(val key: String, val v: Int, val cIp: ByteArray, val cPort: Int,
+                          val sIp: ByteArray, val sPort: Int) {
+        val sock = DatagramSocket()
+        @Volatile var closed = false
+        @Volatile var lastActive = System.currentTimeMillis()
+        val sendQ = Executors.newSingleThreadExecutor { r -> Thread(r, "a2r-vpn-udp").apply { isDaemon = true } }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        CrashLog.install(this); Cfg.init(this)
+        if (intent?.action == "stop") { // زرار «اقفل» في إشعار التشغيل: قفل يدوي كامل
+            Speed.apply(this, false, null, null, "manual")
+            stopEngine(); stopSelf(); return START_NOT_STICKY
+        }
+        if (!Speed.on) { stopEngine(); stopSelf(); return START_NOT_STICKY }
+        downBucket.setMbps(Speed.down); upBucket.setMbps(Speed.up)
+        if (engineOn) { goForeground(); return START_STICKY } // السرعات اتحدثت على طول من غير قطع
+        if (!startEngine()) { stopSelf(); return START_NOT_STICKY }
+        return START_STICKY
+    }
+
+    override fun onRevoke() { stopEngine(); Speed.revoked(this); super.onRevoke() }
+    override fun onDestroy() { stopEngine(); super.onDestroy() }
+
+    private fun goForeground() {
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                if (nm.getNotificationChannel(Speed.CH) == null)
+                    nm.createNotificationChannel(NotificationChannel(Speed.CH, "تحديد السرعة", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) })
+            }
+            val pi = PendingIntent.getActivity(this, 8, Intent(this, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0))
+            val stopPi = PendingIntent.getService(this, 9, Intent(this, LinkVpnService::class.java).setAction("stop"),
+                PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0))
+            @Suppress("DEPRECATION")
+            val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, Speed.CH) else Notification.Builder(this).setPriority(Notification.PRIORITY_LOW)
+            val n = b.setSmallIcon(resources.getIdentifier("ic_stat", "drawable", packageName))
+                .setContentTitle("تحديد السرعة شغال")
+                .setContentText(Speed.ratesTxt() + " — VPN محلي على الجهاز ده بس")
+                .setContentIntent(pi).setOngoing(true)
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "اقفل تحديد السرعة", stopPi)
+                .build()
+            if (Build.VERSION.SDK_INT >= 34) startForeground(Speed.NID_RUN, n, 0x40000000 /* SPECIAL_USE */)
+            else startForeground(Speed.NID_RUN, n)
+        } catch (e: Exception) {}
+    }
+
+    private fun startEngine(): Boolean {
+        val b = Builder()
+        b.setSession("A2R Link — تحديد السرعة")
+        b.setMtu(1500)
+        try { b.setBlocking(true) } catch (e: Exception) {}
+        b.addAddress("10.7.0.2", 32)
+        // الإنترنت العام بس: الشبكة المحلية برّه التحديد (راوتر/أجهزة البيت/نقل ملفات محلي)
+        for ((addr, prefix) in VpnPure.publicRoutesV4()) try { b.addRoute(addr, prefix) } catch (e: Exception) {}
+        try { b.addAddress("fd00:7::2", 128); b.addRoute("2000::", 3) } catch (e: Exception) {} // IPv6 العام بس
+        // DNS الشبكة الحالية زي ما هو (بيعدّي من النفق وبيتforward لعنوانه) — ولو معرفناش، بديل عام
+        var dns = 0
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            @Suppress("DEPRECATION") val lp = if (Build.VERSION.SDK_INT >= 23) cm.getLinkProperties(cm.activeNetwork) else null
+            for (d in lp?.dnsServers ?: emptyList()) {
+                val h = d.hostAddress ?: continue
+                try { b.addDnsServer(h); dns++ } catch (e: Exception) {}
+            }
+        } catch (e: Exception) {}
+        if (dns == 0) try { b.addDnsServer("1.1.1.1") } catch (e: Exception) {}
+        // Link نفسه برّه: الربط مع Home ونقل الملفات والتحديث مبيتحددوش. وHome لو على نفس الجهاز.
+        try { b.addDisallowedApplication(packageName) } catch (e: Exception) {}
+        try { b.addDisallowedApplication("com.a2r.home") } catch (e: Exception) {}
+        try {
+            b.setConfigureIntent(PendingIntent.getActivity(this, 10, Intent(this, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)))
+        } catch (e: Exception) {}
+        val fd = try { b.establish() } catch (e: Exception) { null }
+        if (fd == null) {
+            Cfg.p.edit().putBoolean("sl_pending", true).apply()
+            Speed.notifyAsk(this, revoked = true)
+            return false
+        }
+        instance = this
+        tun = fd
+        tunOut = FileOutputStream(fd.fileDescriptor)
+        engineOn = true
+        Speed.running = true
+        Cfg.p.edit().putBoolean("sl_pending", false).apply()
+        Speed.clearAsk(this)
+        goForeground()
+        pool.execute { tunLoop(fd) }
+        pool.execute { cleanupLoop() }
+        Ui.changed()
+        return true
+    }
+
+    private fun stopEngine() {
+        if (instance === this) instance = null
+        if (!engineOn && tun == null) { Speed.running = false; return }
+        engineOn = false
+        Speed.running = false
+        try { tun?.close() } catch (e: Exception) {}
+        tun = null; tunOut = null
+        for (f in tcpFlows.values) closeTcp(f)
+        for (f in udpFlows.values) closeUdp(f)
+        tcpFlows.clear(); udpFlows.clear()
+        Speed.saveTun(this)
+        try {
+            if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
+            else @Suppress("DEPRECATION") stopForeground(true)
+        } catch (e: Exception) {}
+        Ui.changed()
+    }
+
+    private fun tunWrite(pkt: ByteArray) {
+        val out = tunOut ?: return
+        synchronized(tunWriteLock) {
+            try { out.write(pkt); Speed.addTun(this, pkt.size) } catch (e: Exception) {}
+        }
+    }
+
+    private fun tunLoop(fd: ParcelFileDescriptor) {
+        val input = FileInputStream(fd.fileDescriptor)
+        val buf = ByteArray(32767)
+        while (engineOn) {
+            val n = try { input.read(buf) } catch (e: Exception) { -1 }
+            if (n <= 0) break
+            Speed.addTun(this, n)
+            val p = VpnPure.parse(buf, n) ?: continue
+            try {
+                if (p.proto == 6) handleTcp(p) else handleUdp(p)
+            } catch (e: Exception) {}
+        }
+        if (engineOn) { // النفق قفل من النظام
+            engineOn = false; Speed.running = false
+            Speed.revoked(this)
+            stopSelf()
+        }
+    }
+
+    private fun cleanupLoop() {
+        while (engineOn) {
+            try { Thread.sleep(30_000) } catch (e: Exception) { return }
+            val now = System.currentTimeMillis()
+            for (f in tcpFlows.values) if (now - f.lastActive > 10 * 60_000L) { tcpFlows.remove(f.key); closeTcp(f) }
+            for (f in udpFlows.values) if (now - f.lastActive > 90_000L) { udpFlows.remove(f.key); closeUdp(f) }
+            Speed.saveTun(this)
+        }
+    }
+
+    // ---------- TCP ----------
+    private fun seqDiff(a: Long, b: Long): Long = (a - b).toInt().toLong() // فرق seq بـ32-bit
+
+    private fun tcpSeg(f: TcpFlow, flags: Int, seq: Long, ack: Long, windowField: Int,
+                       options: ByteArray?, data: ByteArray?, dataOff: Int = 0, dataLen: Int = 0): ByteArray {
+        val optLen = options?.size ?: 0
+        val seg = ByteArray(20 + optLen + dataLen)
+        VpnPure.p16(seg, 0, f.sPort); VpnPure.p16(seg, 2, f.cPort)
+        VpnPure.p32(seg, 4, seq); VpnPure.p32(seg, 8, ack)
+        seg[12] = (((20 + optLen) / 4) shl 4).toByte()
+        seg[13] = flags.toByte()
+        VpnPure.p16(seg, 14, windowField)
+        if (options != null) System.arraycopy(options, 0, seg, 20, optLen)
+        if (data != null && dataLen > 0) System.arraycopy(data, dataOff, seg, 20 + optLen, dataLen)
+        return VpnPure.build(f.v, 6, f.sIp, f.cIp, seg)
+    }
+
+    private fun advWindowField(f: TcpFlow): Int {
+        val free = (262144 - f.queuedBytes.get()).coerceIn(0, 262144)
+        return free shr 2 // wscale=2 في SYN-ACK
+    }
+
+    private fun sendAck(f: TcpFlow) {
+        tunWrite(tcpSeg(f, 0x10, f.serverSeq, f.writtenSeq, advWindowField(f), null, null))
+    }
+
+    private fun handleTcp(p: VpnPure.Pkt) {
+        if (p.len < 20) return
+        val b = p.buf; val o = p.off
+        val cPort = VpnPure.u16(b, o); val sPort = VpnPure.u16(b, o + 2)
+        val seq = VpnPure.u32(b, o + 4); val ack = VpnPure.u32(b, o + 8)
+        val headLen = ((b[o + 12].toInt() shr 4) and 0xF) * 4
+        if (headLen < 20 || headLen > p.len) return
+        val flags = b[o + 13].toInt() and 0xFF
+        val window = VpnPure.u16(b, o + 14)
+        val dataOff = o + headLen; val dataLen = p.len - headLen
+        val key = "t" + p.v + VpnPure.hex(p.src) + ":" + cPort + ">" + VpnPure.hex(p.dst) + ":" + sPort
+        var f = tcpFlows[key]
+        if (flags and 0x04 != 0) { // RST
+            if (f != null) { tcpFlows.remove(key); closeTcp(f) }
+            return
+        }
+        if (flags and 0x02 != 0 && flags and 0x10 == 0) { // SYN
+            if (f != null && !f.closed) return // إعادة SYN أثناء الاتصال
+            f = TcpFlow(key, p.v, p.src, cPort, p.dst, sPort)
+            f.clientIsn = seq; f.expectSeq = (seq + 1) and 0xFFFFFFFFL; f.writtenSeq = f.expectSeq
+            f.serverSeq = rnd.nextInt().toLong() and 0xFFFFFFFFL
+            f.clientAcked = f.serverSeq
+            f.clientWindow = window.toLong()
+            // خيارات SYN: MSS + window scale
+            var i = o + 20; val optEnd = o + headLen
+            while (i < optEnd) {
+                val kind = b[i].toInt() and 0xFF
+                if (kind == 0) break
+                if (kind == 1) { i++; continue }
+                if (i + 1 >= optEnd) break
+                val l = b[i + 1].toInt() and 0xFF
+                if (l < 2 || i + l > optEnd) break
+                if (kind == 2 && l == 4) f.clientMss = VpnPure.u16(b, i + 2).coerceIn(512, if (p.v == 4) 1460 else 1440)
+                if (kind == 3 && l == 3) f.clientWscale = (b[i + 2].toInt() and 0xFF).coerceAtMost(14)
+                i += l
+            }
+            tcpFlows[key] = f
+            val flow = f
+            pool.execute { connectTcp(flow) }
+            return
+        }
+        if (f == null || f.closed) {
+            // باكت لاتصال مش موجود: RST علشان التطبيق ميعلّقش
+            val tmp = TcpFlow(key, p.v, p.src, cPort, p.dst, sPort)
+            tunWrite(tcpSeg(tmp, 0x14, ack, (seq + dataLen + if (flags and 0x01 != 0) 1 else 0) and 0xFFFFFFFFL, 0, null, null))
+            return
+        }
+        f.lastActive = System.currentTimeMillis()
+        if (flags and 0x10 != 0) { // ACK: نافذة العميل + اللي وصله
+            synchronized(f.lock) {
+                if (seqDiff(ack, f.clientAcked) > 0) f.clientAcked = ack
+                f.clientWindow = window.toLong() shl f.clientWscale
+                f.lock.notifyAll()
+            }
+            if (f.finToClient && seqDiff(ack, f.serverSeq) >= 0 && f.finFromClient) {
+                tcpFlows.remove(key); closeTcp(f); return
+            }
+        }
+        if (dataLen > 0 && f.established) {
+            var off = dataOff; var len = dataLen; var s = seq
+            val dup = seqDiff(f.expectSeq, s)
+            if (dup > 0) { // جزء أو كلها إعادة: نشيل اللي عندنا
+                if (dup >= len) { sendAck(f); return }
+                off += dup.toInt(); len -= dup.toInt(); s = f.expectSeq
+            }
+            if (seqDiff(s, f.expectSeq) != 0L) { sendAck(f); return } // فجوة: اطلب إعادة بـdup ACK
+            if (f.queuedBytes.get() > 512 * 1024) { sendAck(f); return } // الطابور مليان: العميل هيعيد
+            val chunk = b.copyOfRange(off, off + len)
+            f.expectSeq = (f.expectSeq + len) and 0xFFFFFFFFL
+            f.queuedBytes.addAndGet(len)
+            f.queue.offer(chunk)
+        }
+        if (flags and 0x01 != 0 && !f.finFromClient) { // FIN
+            val finSeq = (seq + dataLen) and 0xFFFFFFFFL
+            if (seqDiff(finSeq, f.expectSeq) == 0L) {
+                f.finFromClient = true
+                f.expectSeq = (f.expectSeq + 1) and 0xFFFFFFFFL
+                f.queue.offer(null)
+            } else sendAck(f)
+        }
+    }
+
+    private fun connectTcp(f: TcpFlow) {
+        try {
+            protect(f.sock)
+            f.sock.tcpNoDelay = true
+            try { f.sock.receiveBufferSize = 256 * 1024 } catch (e: Exception) {}
+            f.sock.connect(InetSocketAddress(InetAddress.getByAddress(f.sIp), f.sPort), 15_000)
+        } catch (e: Exception) {
+            tcpFlows.remove(f.key)
+            if (!f.closed) tunWrite(tcpSeg(f, 0x14, f.serverSeq, f.expectSeq, 0, null, null)) // RST+ACK
+            closeTcp(f); return
+        }
+        if (f.closed) { closeTcp(f); return }
+        f.established = true
+        // SYN-ACK: MSS + wscale=2
+        val mss = if (f.v == 4) 1460 else 1440
+        val opts = byteArrayOf(2, 4, (mss shr 8).toByte(), mss.toByte(), 3, 3, 2, 1)
+        tunWrite(tcpSeg(f, 0x12, f.serverSeq, f.expectSeq, 65535, opts, null))
+        f.serverSeq = (f.serverSeq + 1) and 0xFFFFFFFFL
+        synchronized(f.lock) { f.clientAcked = (f.serverSeq - 1) and 0xFFFFFFFFL }
+        pool.execute { tcpWriter(f) }
+        pool.execute { tcpReader(f) }
+    }
+
+    /** عميل → سيرفر: هنا تحديد الرفع، والـACK بعد الكتابة فالنافذة هي اللي بتخنق العميل */
+    private fun tcpWriter(f: TcpFlow) {
+        try {
+            val out = f.sock.getOutputStream()
+            while (!f.closed) {
+                val chunk = f.queue.take()
+                if (chunk == null) { // FIN من العميل (أو قفلنا الاتصال)
+                    if (f.closed) return
+                    try { f.sock.shutdownOutput() } catch (e: Exception) {}
+                    f.writtenSeq = f.expectSeq
+                    sendAck(f)
+                    return
+                }
+                upBucket.acquire(chunk.size + 40)
+                out.write(chunk); out.flush()
+                f.queuedBytes.addAndGet(-chunk.size)
+                f.writtenSeq = (f.writtenSeq + chunk.size) and 0xFFFFFFFFL
+                f.lastActive = System.currentTimeMillis()
+                sendAck(f)
+            }
+        } catch (e: Exception) {
+            if (!f.closed) { tcpFlows.remove(f.key); tunWrite(tcpSeg(f, 0x14, f.serverSeq, f.writtenSeq, 0, null, null)); closeTcp(f) }
+        }
+    }
+
+    /** سيرفر → عميل: هنا تحديد التنزيل، وبنحترم نافذة العميل (النفق محلي فمفيش فقد/إعادة) */
+    private fun tcpReader(f: TcpFlow) {
+        val buf = ByteArray(f.clientMss)
+        try {
+            val input = f.sock.getInputStream()
+            while (!f.closed) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (n == 0) continue
+                // استنى نافذة العميل
+                synchronized(f.lock) {
+                    while (!f.closed && seqDiff(f.serverSeq, f.clientAcked) + n > maxOf(f.clientWindow, 16384L)) {
+                        try { f.lock.wait(1000) } catch (e: Exception) { return }
+                    }
+                }
+                if (f.closed) return
+                downBucket.acquire(n + 40)
+                tunWrite(tcpSeg(f, 0x18, f.serverSeq, f.writtenSeq, advWindowField(f), null, buf, 0, n)) // PSH+ACK
+                f.serverSeq = (f.serverSeq + n) and 0xFFFFFFFFL
+                f.lastActive = System.currentTimeMillis()
+            }
+        } catch (e: Exception) {}
+        if (!f.closed) {
+            f.finToClient = true
+            tunWrite(tcpSeg(f, 0x11, f.serverSeq, f.writtenSeq, advWindowField(f), null, null)) // FIN+ACK
+            f.serverSeq = (f.serverSeq + 1) and 0xFFFFFFFFL
+            if (f.finFromClient) {
+                // ادّي العميل فرصة يعمل ACK وبعدين اقفل
+                pool.execute { try { Thread.sleep(5000) } catch (e: Exception) {}; tcpFlows.remove(f.key); closeTcp(f) }
+            }
+        }
+    }
+
+    private fun closeTcp(f: TcpFlow) {
+        f.closed = true
+        f.queue.offer(null) // صحّي خيط الكتابة علشان يخرج
+        synchronized(f.lock) { f.lock.notifyAll() }
+        try { f.sock.close() } catch (e: Exception) {}
+    }
+
+    // ---------- UDP ----------
+    private fun handleUdp(p: VpnPure.Pkt) {
+        if (p.len < 8) return
+        val b = p.buf; val o = p.off
+        val cPort = VpnPure.u16(b, o); val sPort = VpnPure.u16(b, o + 2)
+        val ulen = VpnPure.u16(b, o + 4)
+        if (ulen < 8 || ulen > p.len) return
+        val data = b.copyOfRange(o + 8, o + ulen)
+        val key = "u" + p.v + VpnPure.hex(p.src) + ":" + cPort + ">" + VpnPure.hex(p.dst) + ":" + sPort
+        var f = udpFlows[key]
+        if (f == null || f.closed) {
+            f = UdpFlow(key, p.v, p.src, cPort, p.dst, sPort)
+            try {
+                protect(f.sock)
+                f.sock.connect(InetSocketAddress(InetAddress.getByAddress(f.sIp), f.sPort))
+            } catch (e: Exception) { return }
+            udpFlows[key] = f
+            val flow = f
+            pool.execute { udpReader(flow) }
+        }
+        f.lastActive = System.currentTimeMillis()
+        val flow = f
+        try {
+            flow.sendQ.execute {
+                upBucket.acquire(data.size + 28)
+                try { flow.sock.send(DatagramPacket(data, data.size)) } catch (e: Exception) {}
+            }
+        } catch (e: Exception) {}
+    }
+
+    private fun udpReader(f: UdpFlow) {
+        val buf = ByteArray(32767)
+        while (!f.closed && engineOn) {
+            val pkt = DatagramPacket(buf, buf.size)
+            try { f.sock.receive(pkt) } catch (e: Exception) { break }
+            downBucket.acquire(pkt.length + 28)
+            val seg = ByteArray(8 + pkt.length)
+            VpnPure.p16(seg, 0, f.sPort); VpnPure.p16(seg, 2, f.cPort); VpnPure.p16(seg, 4, seg.size)
+            System.arraycopy(buf, 0, seg, 8, pkt.length)
+            tunWrite(VpnPure.build(f.v, 17, f.sIp, f.cIp, seg))
+            f.lastActive = System.currentTimeMillis()
+        }
+        udpFlows.remove(f.key)
+        closeUdp(f)
+    }
+
+    private fun closeUdp(f: UdpFlow) {
+        f.closed = true
+        try { f.sock.close() } catch (e: Exception) {}
+        try { f.sendQ.shutdownNow() } catch (e: Exception) {}
     }
 }
 
@@ -3766,6 +4546,8 @@ class MainActivity : Activity() {
     private var nameEdit: EditText? = null
     private var summaryBox: LinearLayout? = null
     private var page = 0 // 1.6: 0 = الشاشة الرئيسية، 1 = الإعدادات (بعد كلمة السر)
+    private var speedAsking = false
+    private var forceSpeedAsk = false
     private var upd: Upd? = null // تحديث التطبيق من GitHub
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -3785,6 +4567,7 @@ class MainActivity : Activity() {
         frame = android.widget.FrameLayout(this); frame.setBackgroundColor(BG)
         frame.addView(sv, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         setContentView(frame)
+        if (intent?.action == "speed_ask" || intent?.hasExtra("speed_ask") == true) forceSpeedAsk = true
         handleXferIntent(intent)
         // تحديث: بيدوّر بهدوء مرة لما التطبيق يفتح، والسؤال بيظهر في الشاشة الرئيسية بس
         upd = Upd(this).also { u ->
@@ -3794,7 +4577,25 @@ class MainActivity : Activity() {
         }
     }
 
-    override fun onNewIntent(i: Intent?) { super.onNewIntent(i); handleXferIntent(i) }
+    override fun onNewIntent(i: Intent?) {
+        super.onNewIntent(i)
+        if (i?.action == "speed_ask" || i?.hasExtra("speed_ask") == true) forceSpeedAsk = true
+        handleXferIntent(i)
+    }
+
+    /** إذن الـVPN المحلي: النظام بيسأل أول تفعيل بس. الطلب المحفوظ من Home بيتسأل عنه أول ما Link يبقى في الواجهة */
+    private fun maybeAskSpeed(force: Boolean) {
+        if (!Speed.on || speedAsking || isFinishing) return
+        val prep = Speed.prepare(this)
+        if (prep == null) { if (!Speed.running) Speed.kick(this); return }
+        if (!force && Speed.at <= Cfg.p.getLong("sl_asked_at", 0L)) return
+        Cfg.p.edit().putLong("sl_asked_at", Speed.at).apply()
+        speedAsking = true
+        try { startActivityForResult(prep, 80) } catch (e: Exception) {
+            speedAsking = false
+            toast("الموبايل رفض يفتح إذن الـVPN — جرّب من إعدادات Link")
+        }
+    }
 
     private fun handleXferIntent(i: Intent?) {
         i ?: return
@@ -3817,6 +4618,8 @@ class MainActivity : Activity() {
         // 1.6: الإعدادات بتتقفل لوحدها لو التطبيق فضل برّه أكتر من 3 دقايق
         if (page == 1 && System.currentTimeMillis() - Prot.lastUnlock > 3 * 60_000L) { page = 0; Prot.lock() }
         build()
+        val force = forceSpeedAsk; forceSpeedAsk = false
+        maybeAskSpeed(force)
         upd?.onResume()
     }
 
@@ -4014,6 +4817,15 @@ class MainActivity : Activity() {
         // شريط التحديث الثابت في الشاشة الرئيسية (زي A2R Contacts)
         updBannerView()?.let { root.addView(it) }
 
+        // تحديد السرعة: بيظهر بس لو مفعّل/مستني (مقفول افتراضيًا فمفيش كارت)
+        if (Speed.on) {
+            val sc2 = card()
+            sc2.addView(tv(if (Speed.running) "✓ تحديد السرعة شغال" else "⏳ تحديد السرعة مستني التفعيل", 15f, if (Speed.running) OK else GOLD, true))
+            sc2.addView(tv(Speed.ratesTxt() + if (Speed.src == "home") " — من A2R Home" else " — يدوي من الإعدادات", 13f, MUTED))
+            if (!Speed.running) sc2.addView(btn("فعّل دلوقتي", true) { maybeAskSpeed(true) })
+            root.addView(sc2)
+        }
+
         // اسم الجهاز — يظهر أول مرة بس لحد ما يتسمى، بعد كده من ⋮ «تغيير الاسم»
         nameEdit = null
         if (!Cfg.named) {
@@ -4148,6 +4960,22 @@ class MainActivity : Activity() {
         background = GradientDrawable().apply { setColor(SURF2); cornerRadius = dp(14).toFloat() }
         setPadding(dp(12), dp(10), dp(12), dp(10))
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+    }
+
+    private fun speedField(h: String, v: Double): EditText = EditText(this).apply {
+        hint = h; setHintTextColor(0x80FFFFFF.toInt()); setTextColor(Color.WHITE)
+        if (v > 0.0) setText(if (v == v.toLong().toDouble()) v.toLong().toString() else v.toString())
+        inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        textDirection = View.TEXT_DIRECTION_LOCALE
+        background = GradientDrawable().apply { setColor(SURF2); cornerRadius = dp(14).toFloat() }
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+    }
+
+    private fun parseMbps(t: String): Double? {
+        val x = t.trim().replace(',', '.').replace('٫', '.')
+        if (x.isEmpty()) return 0.0
+        return x.toDoubleOrNull()
     }
 
     private fun dlgBox(): LinearLayout = LinearLayout(this).apply {
@@ -4285,6 +5113,36 @@ class MainActivity : Activity() {
         pc.addView(tv("لو Link وقف أو اتقفل وهو على واي فاي البيت، A2R Home بيبعتلك إشعار «A2R Link مش شغال على …» — إشعار بس، من غير حظر.", 12.5f, MUTED))
         root.addView(pc)
 
+        // تحديد السرعة (VPN محلي اختياري — مقفول افتراضيًا)
+        val spc = card()
+        spc.addView(tv("تحديد السرعة (VPN محلي)", 15f, Color.WHITE, true))
+        spc.addView(tv("بيحدد سرعة نت الجهاز ده بس (تنزيل ورفع بالميجا/ثانية، و0 يعني من غير حد في الاتجاه ده). " +
+            "الترافيك بيعدّي جوه الجهاز وبيطلع من نفس الشبكة — مفيش سيرفر برّه. Link نفسه برّه التحديد علشان الربط ونقل الملفات والتحديث ميتأثروش. " +
+            "مقفول من الأول، وبيتفعّل من هنا أو من A2R Home للجهاز ده. أول مرة النظام هيسألك إذن VPN. لو تطبيق VPN تاني اشتغل، ده هيقف.", 12.5f, MUTED))
+        spc.addView(tv(when {
+            !Speed.on -> "الحالة: مقفول"
+            Speed.running -> "الحالة: شغال ✓ — " + Speed.ratesTxt()
+            else -> "الحالة: مستني التفعيل ⏳ — " + Speed.ratesTxt()
+        } + if (Speed.on && Speed.src == "home") " (من A2R Home)" else "", 13.5f, if (Speed.running) OK else GOLD, true))
+        val downE = speedField("سرعة التنزيل (ميجا/ثانية) — 0 = من غير حد", Speed.down)
+        val upE = speedField("سرعة الرفع (ميجا/ثانية) — 0 = من غير حد", Speed.up)
+        spc.addView(downE); spc.addView(upE)
+        spc.addView(btn(if (Speed.on) "احفظ السرعات" else "شغّل تحديد السرعة", true) {
+            Prot.touch()
+            val d = parseMbps(downE.text.toString()); val u = parseMbps(upE.text.toString())
+            if (d == null || u == null) toast("اكتب أرقام صح (مثلاً 2 أو 0.5)")
+            else if (d <= 0.0 && u <= 0.0) toast("حط حد في اتجاه واحد على الأقل — 0 في الاتنين يعني مفيش تحديد")
+            else {
+                Speed.apply(this, true, d, u, "manual")
+                toast(if (Speed.running) "اتحفظ وشغال ✓" else "اتحفظ — وافق على إذن الـVPN علشان يشتغل")
+                build(); maybeAskSpeed(true)
+            }
+        })
+        if (Speed.on) spc.addView(btn("اقفل تحديد السرعة") {
+            Prot.touch(); Speed.apply(this, false, null, null, "manual"); toast("اتقفل"); build()
+        })
+        root.addView(spc)
+
         // كلمة السر
         val wc = card()
         wc.addView(tv("كلمة السر", 15f, Color.WHITE, true))
@@ -4414,6 +5272,7 @@ class MainActivity : Activity() {
     }
 
     private fun onUiChanged() {
+        if (Speed.on && Speed.pending && resumed) maybeAskSpeed(false)
         val a = Xfer.recv.asking()
         if (a != null && a.id != lastAsk && page in intArrayOf(0, 3, 4, 5, 6)) { lastAsk = a.id; trustBox = false; page = 5; build(); return }
         val s = stateSig()
@@ -5398,6 +6257,12 @@ class MainActivity : Activity() {
     // ---------------- نتايج الاختيار ----------------
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 80) { // إذن الـVPN المحلي
+            speedAsking = false
+            if (resultCode == RESULT_OK) { Speed.kick(this); toast("تحديد السرعة بيشتغل ✓") }
+            else { toast("من غير موافقة الـVPN تحديد السرعة مش هيشتغل — الطلب محفوظ"); Speed.notifyAsk(this) }
+            build(); return
+        }
         if (resultCode != RESULT_OK || data == null) return
         if (requestCode == 79) { data.data?.let { addTree(it) }; return }
         if (requestCode != 77) return
