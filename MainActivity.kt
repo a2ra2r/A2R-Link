@@ -2553,6 +2553,21 @@ object Pf {
                 if (out.size > before && out.last().label != "الذاكرة الداخلية") sd++
             }
         } catch (e: Exception) {}
+        // كارت الذاكرة من /proc/mounts كمان: getExternalFilesDirs ممكن ما ترجّعوش
+        // على بعض الأجهزة، وقراية /storage بتتمنع من غير صلاحية «كل الملفات»
+        try {
+            for (line in java.io.File("/proc/mounts").readLines()) {
+                val f = line.split(' ')
+                if (f.size < 2) continue
+                val mp = f[1].replace("\\040", " ")
+                if (!mp.matches(Regex("^/storage/[A-Za-z0-9_-]+$"))) continue
+                val n = mp.substringAfterLast('/')
+                if (n == "emulated" || n == "self") continue
+                val before = out.size
+                add(if (sd == 0) "كارت الذاكرة" else "كارت الذاكرة ${sd + 1}", mp)
+                if (out.size > before) sd++
+            }
+        } catch (e: Exception) {}
         return out
     }
 
@@ -2890,12 +2905,38 @@ object Server {
             try {
                 val s = DatagramSocket(null as java.net.SocketAddress?)
                 s.reuseAddress = true; s.broadcast = true
+                // Home على نفس التلفون بيسمع نفس البورت — SO_REUSEPORT لو متاح علشان الاتنين يسمعوا
+                try {
+                    val opt = Class.forName("jdk.net.ExtendedSocketOptions").getField("SO_REUSEPORT").get(null)
+                    s.javaClass.getMethod("setOption", java.net.SocketOption::class.java, Any::class.java)
+                        .invoke(s, opt, true)
+                } catch (e: Exception) {}
                 s.bind(InetSocketAddress(UDP_PORT))
                 udp = s
+                s.soTimeout = 1000
                 val buf = ByteArray(256)
+                var lastAnn = 0L
                 while (running) {
+                    // إعلان دوري زي Home: الكمبيوتر يسجّل Link حتى لو رد البحث اتفلتر
+                    // أو Home رد لوحده لأنهم بيشاركوا بورت الاكتشاف على نفس التلفون
+                    if (System.currentTimeMillis() - lastAnn >= 5000) {
+                        lastAnn = System.currentTimeMillis()
+                        try {
+                            val m = hello().toString().toByteArray()
+                            val targets = HashSet<String>(); targets.add("255.255.255.255")
+                            try {
+                                for (ni in java.net.NetworkInterface.getNetworkInterfaces()) {
+                                    if (!ni.isUp || ni.isLoopback) continue
+                                    for (ia in ni.interfaceAddresses) ia.broadcast?.hostAddress?.let { targets.add(it) }
+                                }
+                            } catch (e: Exception) {}
+                            for (t in targets) try {
+                                s.send(DatagramPacket(m, m.size, InetAddress.getByName(t), UDP_PORT))
+                            } catch (e: Exception) {}
+                        } catch (e: Exception) {}
+                    }
                     val p = DatagramPacket(buf, buf.size)
-                    s.receive(p)
+                    try { s.receive(p) } catch (e: java.net.SocketTimeoutException) { continue }
                     val msg = String(p.data, 0, p.length).trim()
                     if (!Pure.isLan(p.address)) continue
                     if (msg == "A2R-LINK?") {
