@@ -4,6 +4,7 @@
 // 1.5: نقل ملفات بين أجهزة A2R على نفس الواي فاي — عرض (اسم/حجم/مرسل) ← قبول/رفض ← النقل. المستلم بيتحفظ في Download/A2R.
 // VPN محلي اختياري لتحديد السرعة بس (مقفول افتراضيًا، بيتفعّل من Home أو الإعدادات) — الترافيك بيطلع من نفس الشبكة من غير سيرفر برّه.
 // مفيش أي اتصال بالإنترنت من التطبيق نفسه غير التحديث: بيرد بس على أجهزة الشبكة الداخلية.
+// PF1: الكمبيوتر يوصل لملفات التلفون ويقراها (قراية بس) بعد موافقة «موافق دايمًا» — موافقة لوحدها، غير موافقة استقبال الملفات.
 // 1.6: حماية — الإعدادات بكلمة سر (بتتعمل أول مرة تفتحها)، و«منع المسح» (مدير الجهاز) و«قفل صفحات الإعدادات» — كل واحدة بزرار لوحدها، مقفولين من الأول.
 // الأيقونة في آخر الملف (A2R-ASSETS) وملف build.yml بيطلعها وقت البناء.
 package com.a2r.link
@@ -890,6 +891,13 @@ object Perm {
     }
     // 1.5.1: checkSelfPermission موجودة من أندرويد 6 بس — على 5/5.1 الصلاحيات بتتاخد وقت التثبيت (كانت بتوقّع التطبيق)
     fun has(c: Context, p: String): Boolean = Build.VERSION.SDK_INT < 23 || c.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+
+    /** PF1: «السماح بالوصول لكل الملفات» مفعّل؟ (أندرويد 11+). قبل كده إذن التخزين العادي هو اللي بيحدد.
+     *  SDK check + try علشان الكود يشتغل عادي حتى لو إذن MANAGE_EXTERNAL_STORAGE مش موجود في الـ manifest أصلًا */
+    fun allFiles(c: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= 30) return try { Environment.isExternalStorageManager() } catch (e: Throwable) { false }
+        return has(c, Manifest.permission.READ_EXTERNAL_STORAGE)
+    }
     fun notif(c: Context): Boolean = Build.VERSION.SDK_INT < 33 || c.checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED
     fun battery(c: Context): Boolean = Build.VERSION.SDK_INT < 23 || (c.getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(c.packageName)
 }
@@ -1065,7 +1073,7 @@ object XP {
 
     fun resp(code: Int, j: JSONObject): ByteArray {
         val b = j.toString().toByteArray(Charsets.UTF_8)
-        val st = when (code) { 200 -> "OK"; 400 -> "Bad Request"; 401 -> "Unauthorized"; 403 -> "Forbidden"; 404 -> "Not Found"; 409 -> "Conflict"; 413 -> "Too Large"; else -> "Error" }
+        val st = when (code) { 200 -> "OK"; 400 -> "Bad Request"; 401 -> "Unauthorized"; 403 -> "Forbidden"; 404 -> "Not Found"; 405 -> "Method Not Allowed"; 409 -> "Conflict"; 413 -> "Too Large"; 503 -> "Service Unavailable"; else -> "Error" }
         val h = "HTTP/1.1 $code $st\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${b.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
         return h.toByteArray() + b
     }
@@ -2407,6 +2415,343 @@ object Xfer {
     }
 }
 
+// ====================== PF1: الكمبيوتر يوصل لملفات التلفون (قراية بس) ======================
+// بروتوكول موحّد PF1 (الكمبيوتر وHome بيتكلموا بيه بنفس الشكل)، على نفس سيرفر الشبكة الداخلية:
+//   POST /pf/ask {id,name}     ← {state:"asking"|"approved"|"rejected"} والتوكن بيتبعت مرة واحدة بس بعد «موافق دايمًا»
+//   GET  /pf/files?path=       ← من غير path: الجذور + الأماكن، بـpath: محتويات الفولدر (فولدرات الأول)
+//   GET|HEAD /pf/file?path=    ← بث الملف (Range كامل: a-b وa- و-n) — قراية بس، مفيش كتابة ولا مسح ولا تعديل
+// /pf/files و/pf/file بهيدر X-A2R-PF-Token. الموافقة مربوطة بـid الكمبيوتر الثابت + سر عشوائي (بيتحفظ بصمته بس)،
+// وقايمتها («pf_trust») منفصلة تمامًا عن ثقة استقبال الملفات («trusted») — الموافقة على الاستقبال مش موافقة على قراية الملفات.
+// المسار لازم يبقى جوه جذر تخزين حقيقي بعد canonical: مفيش .. يطلع بره، مفيش /data ولا Android/data|obb.
+object Pf {
+    const val NID_ASK = 0x4713
+    private const val MAX_ASKS = 8
+    private const val MAX_ITEMS = 20_000
+    private const val REASK_GAP_MS = 60_000L   // كمبيوتر اترفض وبطّل يطلب دقيقة وبعدين طلب تاني = طلب جديد يتعرض من الأول
+
+    class Ask(val id: String, var name: String, var ip: String, val created: Long) {
+        @Volatile var state = "asking"        // asking, approved, rejected
+        @Volatile var lastSeen = created
+        @Volatile var tokenOnce: String? = null
+        @Volatile var delivered = false
+    }
+    private val asks = ConcurrentHashMap<String, Ask>()
+    private val lock = Any()
+
+    // ---------- الموافقات المحفوظة (منفصلة عن «trusted» بتاعة استقبال الملفات) ----------
+    fun trust(): JSONObject = try { JSONObject(Cfg.p.getString("pf_trust", "{}") ?: "{}") } catch (e: Exception) { JSONObject() }
+    private fun saveTrust(o: JSONObject) { Cfg.p.edit().putString("pf_trust", o.toString()).apply() }
+    fun revoke(id: String) {
+        synchronized(lock) { val t = trust(); t.remove(id); saveTrust(t); asks.remove(id) }
+        Ui.changed()
+    }
+
+    fun asking(): Ask? = asks.values.filter { it.state == "asking" }.minByOrNull { it.created }
+    fun askingCount(): Int = asks.values.count { it.state == "asking" }
+
+    /** POST /pf/ask — الكمبيوتر بيكرر الطلب كل ثانيتين لحد ما يترد عليه */
+    fun ask(c: Context, j: JSONObject, ip: String): Pair<Int, JSONObject> {
+        val id = XP.cleanId(j.optString("id"))
+        if (id.isEmpty()) return Pair(400, JSONObject().put("error", "bad_id"))
+        val name = XP.cleanFrom(j.optString("name"))
+        val now = System.currentTimeMillis()
+        var notify: Ask? = null
+        val r = synchronized(lock) {
+            // تنضيف خفيف: طلبات خلصت من زمان (الموافق ولسه التوكن متسلّمش بيفضل مكانه)
+            asks.entries.removeAll { (_, a) -> now - a.lastSeen > 24 * 3600_000L && (a.state == "rejected" || (a.state == "approved" && a.delivered)) }
+            val a = asks[id]
+            when {
+                a != null && a.state == "approved" -> {
+                    a.lastSeen = now
+                    if (!a.delivered && a.tokenOnce != null) {
+                        a.delivered = true; val t = a.tokenOnce; a.tokenOnce = null
+                        Pair(200, JSONObject().put("state", "approved").put("token", t))   // مرة واحدة بس
+                    } else Pair(200, JSONObject().put("state", "approved"))
+                }
+                a != null && a.state == "rejected" && now - a.lastSeen <= REASK_GAP_MS -> {
+                    a.lastSeen = now
+                    Pair(200, JSONObject().put("state", "rejected"))
+                }
+                a != null && a.state == "asking" -> {
+                    val gap = now - a.lastSeen
+                    a.lastSeen = now; a.name = name; a.ip = ip
+                    if (gap > REASK_GAP_MS) notify = a   // رجع يطلب بعد ما مشي: ننبّه تاني
+                    Pair(200, JSONObject().put("state", "asking"))
+                }
+                trust().has(id) -> Pair(200, JSONObject().put("state", "approved"))   // موافق له من قبل والتوكن اتسلّم — مبيتبعتش تاني في ask
+                a == null && askingCount() >= MAX_ASKS -> Pair(503, JSONObject().put("error", "busy"))
+                else -> {
+                    val na = Ask(id, name, ip, now); asks[id] = na; notify = na
+                    Pair(200, JSONObject().put("state", "asking"))
+                }
+            }
+        }
+        notify?.let { notifyAsk(c, it); Ui.changed() }
+        return r
+    }
+
+    /** قرار صاحب التلفون (من الشاشة أو الإشعار) */
+    fun decide(c: Context, id: String, yes: Boolean): Boolean {
+        val now = System.currentTimeMillis()
+        val ok = synchronized(lock) {
+            val a = asks[id]
+            if (a == null || a.state != "asking") false else {
+                if (yes) {
+                    val tok = XP.hex(24)
+                    val t = trust(); t.put(id, JSONObject().put("n", a.name).put("h", XP.sha256(tok)).put("at", now)); saveTrust(t)
+                    a.state = "approved"; a.tokenOnce = tok; a.delivered = false
+                } else { a.state = "rejected"; a.tokenOnce = null }
+                a.lastSeen = now
+                true
+            }
+        }
+        if (ok) {
+            try { (c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NID_ASK) } catch (e: Exception) {}
+            asking()?.let { notifyAsk(c, it) }   // فيه طلب تاني مستني وراه؟
+            Ui.changed()
+        }
+        return ok
+    }
+
+    /** التوكن ده بتاع كمبيوتر موافق له؟ بيرجع الـid أو null */
+    private fun tokenPc(tok: String?): String? {
+        if (tok.isNullOrEmpty() || tok.length < 16) return null
+        val h = XP.sha256(tok); val t = trust()
+        for (k in t.keys()) { val e = t.optJSONObject(k) ?: continue; if (XP.safeEq(e.optString("h"), h)) return k }
+        return null
+    }
+
+    // ---------- جذور التخزين (ذاكرة داخلية + كارت ذاكرة لو موجود) ----------
+    class Root(val label: String, val dir: File, val canon: String)
+
+    fun roots(c: Context): List<Root> {
+        val out = ArrayList<Root>(); val seen = HashSet<String>()
+        fun add(label: String, path: String?) {
+            if (path.isNullOrEmpty()) return
+            val f = File(path)
+            val canon = try { f.canonicalPath } catch (e: Exception) { return }
+            if (!f.isDirectory) return
+            if (seen.add(canon)) out.add(Root(label, f, canon))
+        }
+        @Suppress("DEPRECATION")
+        val internal = try { Environment.getExternalStorageDirectory()?.path } catch (e: Exception) { null }
+        add("الذاكرة الداخلية", internal)
+        var sd = 0
+        try {
+            for (d in c.getExternalFilesDirs(null)) {
+                if (d == null) continue
+                // <root>/Android/data/<pkg>/files → الجذر هو اللي قبل Android
+                val seg = d.path.split('/')
+                if (seg.size < 5 || seg[seg.size - 1] != "files" || seg[seg.size - 3] != "data" || seg[seg.size - 4] != "Android") continue
+                val rootPath = seg.dropLast(4).joinToString("/").ifEmpty { "/" }
+                val before = out.size
+                add(when {
+                    out.isEmpty() -> "الذاكرة الداخلية"
+                    sd == 0 -> "كارت الذاكرة"
+                    else -> "كارت الذاكرة ${sd + 1}"
+                }, rootPath)
+                if (out.size > before && out.last().label != "الذاكرة الداخلية") sd++
+            }
+        } catch (e: Exception) {}
+        return out
+    }
+
+    /** أماكن سريعة في الذاكرة الداخلية (اللي موجود منها بس) */
+    private fun places(rs: List<Root>): JSONArray {
+        val a = JSONArray(); val base = rs.firstOrNull()?.dir ?: return a
+        val cand = listOf(
+            "التنزيلات" to listOf("Download"),
+            "الكاميرا" to listOf("DCIM"),
+            "الصور" to listOf("Pictures"),
+            "الفيديو" to listOf("Movies"),
+            "الموسيقى" to listOf("Music"),
+            "المستندات" to listOf("Documents"),
+            "واتساب" to listOf("Android/media/com.whatsapp/WhatsApp", "WhatsApp"),
+        )
+        for ((label, rels) in cand) for (rel in rels) {
+            val f = File(base, rel)
+            if (f.isDirectory) { a.put(JSONObject().put("label", label).put("path", f.path)); break }
+        }
+        return a
+    }
+
+    /** المسار المطلوب → ملف حقيقي جوه جذر تخزين، أو null (برّه الجذور / مسار تطبيق خاص).
+     *  الفحص على الـcanonical (الـ.. والروابط الرمزية بتتحل)، والرجوع بمسار الوصول العادي بتاع الجذر */
+    private fun resolve(c: Context, path: String): File? {
+        if (path.isEmpty() || path.contains('\u0000')) return null
+        val canon = try { File(path).canonicalPath } catch (e: Exception) { return null }
+        for (r in roots(c)) {
+            if (canon == r.canon) return r.dir
+            if (canon.startsWith(r.canon + "/")) {
+                val rel = canon.substring(r.canon.length + 1)
+                val seg = rel.split('/')
+                // مسارات التطبيقات الخاصة ممنوعة حتى لو النظام سامح (Android/media مسموح — واتساب هناك)
+                if (seg.size >= 2 && seg[0].equals("Android", true) && (seg[1].equals("data", true) || seg[1].equals("obb", true))) return null
+                return File(r.dir, rel)
+            }
+        }
+        return null
+    }
+
+    /** «لفوق» من الفولدر ده: مسار الأب، أو "" لو ده جذر (يعني ارجع لقايمة الجذور) */
+    private fun upOf(c: Context, f: File): String {
+        for (r in roots(c)) if (f.path == r.dir.path) return ""
+        return f.parentFile?.path ?: ""
+    }
+
+    /** GET /pf/files */
+    fun files(c: Context, path: String?): Pair<Int, JSONObject> {
+        val all = Perm.allFiles(c)
+        if (path.isNullOrEmpty()) {
+            val rs = roots(c)
+            val items = JSONArray()
+            for (r in rs) items.put(JSONObject().put("n", r.label).put("d", true).put("root", true).put("path", r.dir.path)
+                .put("free", try { r.dir.usableSpace } catch (e: Exception) { 0L })
+                .put("total", try { r.dir.totalSpace } catch (e: Exception) { 0L }))
+            return Pair(200, JSONObject().put("path", "").put("up", JSONObject.NULL).put("roots", true)
+                .put("allFiles", all).put("places", places(rs)).put("items", items))
+        }
+        val f = resolve(c, path) ?: return Pair(403, JSONObject().put("error", "outside"))
+        if (!f.exists()) return Pair(404, JSONObject().put("error", "not_found"))
+        if (!f.isDirectory) return Pair(400, JSONObject().put("error", "not_dir"))
+        // من غير «كل الملفات» القايمة بترجع اللي النظام سامح بيه بس — ولو اتمنعت خالص بترجع فاضية مع denied، مش بتقع
+        val kids = try { f.listFiles() } catch (e: Exception) { null }
+        val sorted = (kids?.toList() ?: emptyList()).sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase(Locale.ROOT) }))
+        val items = JSONArray()
+        for (k in sorted.take(MAX_ITEMS)) {
+            val d = k.isDirectory
+            items.put(JSONObject().put("n", k.name).put("d", d)
+                .put("s", if (d) 0L else try { k.length() } catch (e: Exception) { 0L })
+                .put("m", try { k.lastModified() } catch (e: Exception) { 0L }))
+        }
+        val r = JSONObject().put("path", f.path).put("up", upOf(c, f)).put("allFiles", all).put("items", items)
+        if (kids == null) r.put("denied", true)
+        if (sorted.size > MAX_ITEMS) r.put("truncated", true)
+        return Pair(200, r)
+    }
+
+    /** Range header → (أول بايت، آخر بايت شامل)، null = مفيش/مش مفهوم (الملف كله)، (-1,-1) = برّه الملف (416) */
+    fun parseRange(h: String?, size: Long): Pair<Long, Long>? {
+        if (h.isNullOrBlank()) return null
+        val t = h.trim()
+        if (!t.startsWith("bytes=", true)) return null
+        val spec = t.substring(6).trim()
+        if (spec.contains(',')) return null   // أكتر من مدى في طلب واحد مش مدعوم — يرجع الملف كله
+        val dash = spec.indexOf('-')
+        if (dash < 0) return null
+        val a = spec.substring(0, dash).trim(); val b = spec.substring(dash + 1).trim()
+        if (size <= 0) return Pair(-1L, -1L)
+        if (a.isEmpty()) {                    // ‎-n : آخر n بايت
+            val n = b.toLongOrNull() ?: return null
+            if (n <= 0) return Pair(-1L, -1L)
+            return Pair(maxOf(0L, size - n), size - 1)
+        }
+        val start = a.toLongOrNull() ?: return null
+        if (start < 0) return null
+        if (start >= size) return Pair(-1L, -1L)
+        if (b.isEmpty()) return Pair(start, size - 1)
+        val end0 = b.toLongOrNull() ?: return null
+        if (end0 < start) return Pair(-1L, -1L)
+        return Pair(start, minOf(end0, size - 1))
+    }
+
+    private fun asciiName(n: String): String = n.map { if (it.code in 32..126 && it != '"' && it != '\\') it else '_' }.joinToString("")
+
+    /** GET|HEAD /pf/file — بث قراية بس */
+    private fun file(c: Context, r: XP.Req, out: OutputStream) {
+        val f = resolve(c, r.q["path"] ?: "")
+        if (f == null) { out.write(XP.resp(403, JSONObject().put("error", "outside"))); out.flush(); return }
+        if (!f.exists() || !f.isFile) { out.write(XP.resp(404, JSONObject().put("error", "not_found"))); out.flush(); return }
+        val size = try { f.length() } catch (e: Exception) { 0L }
+        val range = parseRange(r.headers["range"], size)
+        if (range != null && range.first < 0) {
+            out.write(("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$size\r\nContent-Length: 0\r\n" +
+                "Accept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray())
+            out.flush(); return
+        }
+        val start = range?.first ?: 0L
+        val end = range?.second ?: (size - 1)
+        val len = if (size == 0L) 0L else end - start + 1
+        val sb = StringBuilder()
+        sb.append(if (range != null) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n")
+        sb.append("Content-Type: ").append(Xfer.mimeOf(f.name)).append("\r\n")
+        sb.append("Content-Disposition: attachment; filename=\"").append(asciiName(f.name))
+            .append("\"; filename*=UTF-8''").append(XP.enc(f.name).replace("*", "%2A")).append("\r\n")
+        sb.append("Accept-Ranges: bytes\r\n")
+        if (range != null) sb.append("Content-Range: bytes ").append(start).append('-').append(end).append('/').append(size).append("\r\n")
+        sb.append("Content-Length: ").append(len).append("\r\n")
+        sb.append("Cache-Control: no-store\r\nConnection: close\r\n\r\n")
+        out.write(sb.toString().toByteArray(Charsets.UTF_8))
+        if (r.method == "HEAD" || len == 0L) { out.flush(); return }
+        var raf: RandomAccessFile? = null
+        try {
+            raf = RandomAccessFile(f, "r")
+            raf.seek(start)
+            val buf = ByteArray(256 * 1024)
+            var left = len
+            while (left > 0) {
+                val n = raf.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                if (n < 0) break   // الملف صغّر وهو بيتبعت — الاتصال هيتقفل على اللي وصل
+                out.write(buf, 0, n); left -= n
+            }
+            out.flush()
+        } catch (e: Exception) {
+            // الاتصال اتقطع من الكمبيوتر — مفيش حاجة تتعمل
+        } finally { try { raf?.close() } catch (e: Exception) {} }
+    }
+
+    /** مسارات PF1 (السيرفر بيندهها بعد حارس الشبكة الداخلية). التوكن بتاعها لوحده — مش توكن الاقتران */
+    fun handle(c: Context, r: XP.Req, inp: InputStream, out: OutputStream, ip: String) {
+        Cfg.init(c)
+        fun send(p: Pair<Int, JSONObject>) { out.write(XP.resp(p.first, p.second)); out.flush() }
+        when (r.path) {
+            "/pf/ask" -> {
+                if (r.method != "POST") { send(Pair(405, JSONObject().put("error", "method"))); return }
+                if (r.len <= 0 || r.len > 64 * 1024) { send(Pair(413, JSONObject().put("error", "too_big"))); return }
+                val j = try { JSONObject(String(XP.readBody(inp, r.len.toInt()), Charsets.UTF_8)) } catch (e: Exception) { null }
+                if (j == null) send(Pair(400, JSONObject().put("error", "bad_json"))) else send(ask(c, j, ip))
+            }
+            "/pf/files", "/pf/file" -> {
+                if (tokenPc(r.headers["x-a2r-pf-token"]) == null) { send(Pair(401, JSONObject().put("error", "need_approval"))); return }
+                if (r.method != "GET" && r.method != "HEAD") { send(Pair(405, JSONObject().put("error", "method"))); return }
+                if (r.path == "/pf/file") file(c, r, out)
+                else {
+                    val p = files(c, r.q["path"])
+                    if (r.method == "HEAD") {
+                        val b = p.second.toString().toByteArray(Charsets.UTF_8)
+                        out.write(("HTTP/1.1 ${p.first} OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${b.size}\r\n" +
+                            "Cache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray())
+                        out.flush()
+                    } else send(p)
+                }
+            }
+            else -> send(Pair(404, JSONObject().put("error", "no_route")))
+        }
+    }
+
+    // ---------- إشعار طلب الموافقة (زي طلب نقل الملفات) ----------
+    private fun notifyAsk(c: Context, a: Ask) {
+        Xfer.ensureChannel(c)
+        if (!Perm.notif(c)) return
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
+        val ic = c.resources.getIdentifier("ic_stat", "drawable", c.packageName)
+        val open = PendingIntent.getActivity(c, ("pfask" + a.id).hashCode(),
+            Intent(c, MainActivity::class.java).apply { action = "pf_ask"; putExtra("offer", a.id); addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP) }, flags)
+        fun svc(action: String, req: String) = PendingIntent.getService(c, req.hashCode(),
+            Intent(c, LinkService::class.java).apply { this.action = action; putExtra("offer", a.id) }, flags)
+        @Suppress("DEPRECATION")
+        val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(c, Xfer.CH) else Notification.Builder(c).setPriority(Notification.PRIORITY_HIGH)
+        b.setSmallIcon(ic)
+            .setContentTitle("«${a.name}» عايز يوصل لملفات التلفون")
+            .setContentText("الكمبيوتر عايز يوصل لملفات التلفون ويقراها — موافق دايمًا ولا رفض؟")
+            .setContentIntent(open).setAutoCancel(true).setFullScreenIntent(open, true)
+            .addAction(Notification.Action.Builder(ic, "موافق دايمًا", svc("pf_accept", "pfacc" + a.id)).build())
+            .addAction(Notification.Action.Builder(ic, "رفض", svc("pf_reject", "pfrej" + a.id)).build())
+        if (Build.VERSION.SDK_INT >= 21) b.setCategory(Notification.CATEGORY_CALL)
+        try { (c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(NID_ASK, b.build()) } catch (e: Exception) {}
+    }
+}
+
 // ====================== 1.7: رسومات شاشات النقل (شريط، دايرة، رادار) ======================
 class XBar(c: Context) : View(c) {
     var frac = 0f; set(v) { field = v.coerceIn(0f, 1f); invalidate() }
@@ -2570,7 +2915,7 @@ object Server {
         }
     }
 
-    fun hello(): JSONObject = JSONObject().put("a2r", "link").put("name", Cfg.name).put("id", Cfg.id).put("port", HTTP_PORT).put("v", VERSION).put("xv", XP.XV).put("caps", XP.CAPS).put("speedLimitCap", true)
+    fun hello(): JSONObject = JSONObject().put("a2r", "link").put("name", Cfg.name).put("id", Cfg.id).put("port", HTTP_PORT).put("v", VERSION).put("xv", XP.XV).put("caps", XP.CAPS + ",phonefiles").put("pf", 1).put("speedLimitCap", true)
 
     private fun handle(c: Context, k: Socket) {
         k.soTimeout = 15000
@@ -2593,6 +2938,12 @@ object Server {
             Xfer.init(c)
             if (XRoutes.isUpload(r)) k.soTimeout = 60_000
             try { XRoutes.handle(Xfer.recv, r, i, o, ip) } finally { Xfer.kick() }
+            return
+        }
+        // PF1: الكمبيوتر يوصل لملفات التلفون (قراية بس) — بعد حارس الشبكة الداخلية فوق، وبتوكن موافقة لوحده
+        if (path.startsWith("/pf/")) {
+            if (path == "/pf/file") try { k.sendBufferSize = 1024 * 1024 } catch (e: Exception) {}
+            Pf.handle(c, r, i, o, ip)
             return
         }
         if (n > 64 * 1024) return send(o, 413, JSONObject().put("error", "too_big"))
@@ -2770,6 +3121,8 @@ class LinkService : Service() {
                 "x2_reject" -> Xfer.recv.decide(id, false)
                 "x2_cancel_in" -> Xfer.recv.cancel(id, "me")
                 "x2_cancel_out" -> Xfer.job(id)?.cancel()
+                "pf_accept" -> Pf.decide(this, id, true)
+                "pf_reject" -> Pf.decide(this, id, false)
             }
             Xfer.kick(); Ui.changed()
         }
@@ -4604,6 +4957,7 @@ class MainActivity : Activity() {
             "xfer_accept", "x2_accept" -> { Xfer.recv.decide(id, true); Xfer.kick(); toast("اتقبل ✓ — النقل بدأ"); viewIn = id; viewJob = null; page = 4 }
             "xfer_reject", "x2_reject" -> { Xfer.recv.decide(id, false); Xfer.kick(); toast("اترفض") }
             "x2_ask" -> { if (page != 1) page = 5 }
+            "pf_ask" -> { if (page != 1) page = 5 }
             "x2_view" -> { if (Xfer.job(id) != null) { viewJob = id; viewIn = null } else { viewIn = id; viewJob = null }; if (page != 1) page = 4 }
             "x2_history" -> { if (page != 1) page = 6 }
         }
@@ -5073,6 +5427,7 @@ class MainActivity : Activity() {
         top.addView(lockB)
         root.addView(top)
         trustedCard()
+        pfCard()
 
         // الجهاز
         val dc = card()
@@ -5250,6 +5605,7 @@ class MainActivity : Activity() {
     private val live = ArrayList<() -> Unit>()
     private var sig = ""
     private var lastAsk = ""
+    private var lastPfAsk = ""
     private var trustBox = false
     private var histFilter = 0
     @Volatile private var resumed = false
@@ -5268,6 +5624,8 @@ class MainActivity : Activity() {
         for (o in Xfer.recv.snapshot()) sb.append(o.id).append(o.state[0]).append(if (o.startAt > 0) "s" else "")
         for (j in Xfer.jobs) sb.append(j.id).append(j.state)
         sb.append(Xfer.history().length()).append(Xfer.trusted().length())
+        Pf.asking()?.let { sb.append("P").append(it.id) }
+        sb.append(Pf.trust().length())
         return sb.toString()
     }
 
@@ -5275,6 +5633,8 @@ class MainActivity : Activity() {
         if (Speed.on && Speed.pending && resumed) maybeAskSpeed(false)
         val a = Xfer.recv.asking()
         if (a != null && a.id != lastAsk && page in intArrayOf(0, 3, 4, 5, 6)) { lastAsk = a.id; trustBox = false; page = 5; build(); return }
+        val pa = Pf.asking()
+        if (pa != null && pa.id != lastPfAsk && page in intArrayOf(0, 3, 4, 5, 6)) { lastPfAsk = pa.id; page = 5; build(); return }
         val s = stateSig()
         if (s != sig && page != 2) build() else runLive()
     }
@@ -5364,6 +5724,10 @@ class MainActivity : Activity() {
         Xfer.recv.asking()?.let { a ->
             val b = btn("📥 «${a.from}» عايز يبعتلك ${Xfer.offerLine(a)} — افتح") { goPage(5) }
             xc.addView(b)
+        }
+        // PF1: طلب وصول كمبيوتر لملفات التلفون مستني
+        Pf.asking()?.let { a ->
+            xc.addView(btn("💻 «${a.name}» عايز يوصل لملفات التلفون — افتح") { goPage(5) })
         }
         // نقل شغال
         for (j in Xfer.jobs.filter { it.active() }) xc.addView(miniRow("⬆ لـ «${j.peer.name}»", { j.got() to j.total }, { j.state }) { viewJob = j.id; viewIn = null; goPage(4) })
@@ -6020,6 +6384,7 @@ class MainActivity : Activity() {
     private fun buildReceive() {
         val a = Xfer.recv.asking()
         if (a != null) { askCard(a); return }
+        Pf.asking()?.let { pfAskCard(it); return }
         root.addView(topBar("استقبال", { goPage(0) }))
         val ring = XRing(this); ring.layoutParams = lp(MP, dp(220)).apply { topMargin = dp(10) }
         ring.spin = true; ring.big = "⬇"; ring.small = "جاهز للاستقبال"; ring.color = OK
@@ -6101,6 +6466,58 @@ class MainActivity : Activity() {
         root.addView(c)
         val upd = { cd.text = "بيترفض لوحده بعد " + XP.fmtEta(maxOf(0L, a.deadline() - System.currentTimeMillis()) / 1000) + " لو مردتش" }
         live.add(upd); upd()
+    }
+
+    // ---------------- PF1: طلب وصول الكمبيوتر لملفات التلفون ----------------
+    /** يفتح إعدادات «السماح بالوصول لكل الملفات» للتطبيق ده (أندرويد 11+) */
+    private fun openAllFilesSettings() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try { startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return } catch (e: Exception) {}
+            try { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return } catch (e: Exception) {}
+        } else if (Build.VERSION.SDK_INT >= 23 && !Perm.has(this, Manifest.permission.READ_EXTERNAL_STORAGE)) {
+            requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), 12); return
+        }
+        open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+    }
+
+    private fun pfAskCard(a: Pf.Ask) {
+        val c = LinearLayout(this); c.orientation = LinearLayout.VERTICAL; c.gravity = Gravity.CENTER_HORIZONTAL
+        c.background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xFF2A2412.toInt(), BG)).apply { cornerRadius = dp(22).toFloat() }
+        c.setPadding(dp(16), dp(18), dp(16), dp(16))
+        c.addView(tv("طلب وصول لملفات التلفون", 15f, MUTED, true, true))
+        c.addView(TextView(this).apply {
+            text = "PC"; textSize = 30f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; setTextColor(0xFF1A1405.toInt())
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xFFD9D9D9.toInt()); setStroke(dp(4), GOLD) }
+            layoutParams = LinearLayout.LayoutParams(dp(96), dp(96)).apply { topMargin = dp(14); bottomMargin = dp(10) }
+        })
+        c.addView(tv(a.name, 24f, Color.WHITE, true, true))
+        c.addView(tv(a.ip + " • على نفس الشبكة", 13f, MUTED, center = true))
+        c.addView(tv("الكمبيوتر عايز يوصل لملفات التلفون ويقراها", 20f, GOLD, true, true).apply { setPadding(0, dp(12), 0, dp(10)) })
+        val fl = LinearLayout(this); fl.orientation = LinearLayout.VERTICAL; fl.background = rounded(SURF, 16, 1, 0x22FFFFFF); fl.setPadding(dp(12), dp(8), dp(12), dp(8))
+        fl.layoutParams = lp(MP, WC)
+        fl.addView(tv("قراية بس — يقدر يشوف الملفات وينزّلها على الكمبيوتر، ومش يقدر يمسح ولا يعدّل ولا يضيف حاجة. " +
+            "الموافقة دي لوحدها ومش مربوطة بموافقة استقبال الملفات، وتقدر تلغيها في أي وقت من الإعدادات 🔒.", 13f, Color.WHITE))
+        c.addView(fl)
+        if (!Perm.allFiles(this)) {
+            c.addView(tv("⚠ «السماح بالوصول لكل الملفات» مش مفعّل — الكمبيوتر هيشوف جزء من الملفات بس (اللي النظام سامح بيه).", 13f, GOLD, true).apply { setPadding(0, dp(10), 0, 0) })
+            c.addView(permBtn("اسمح بالوصول لكل الملفات") { openAllFilesSettings() })
+        }
+        val row = LinearLayout(this); row.orientation = LinearLayout.HORIZONTAL; row.layoutParams = lp(MP, dp(62)).apply { topMargin = dp(12) }
+        val rej = Button(this).apply {
+            text = "رفض"; isAllCaps = false; textSize = 18f; typeface = Typeface.DEFAULT_BOLD; setTextColor(BAD)
+            background = rounded(0xFF15181E.toInt(), 16, 2, BAD); layoutParams = lp(0, MP, 1f).apply { marginEnd = dp(5) }
+            setOnClickListener { Pf.decide(this@MainActivity, a.id, false); toast("اترفض"); goPage(0) }
+        }
+        val acc = sendBtn("موافق دايمًا") {
+            Pf.decide(this@MainActivity, a.id, true)
+            toast("اتوافق ✓ — «${a.name}» يقدر يقرا ملفات التلفون")
+            goPage(0)
+        }
+        acc.layoutParams = lp(0, MP, 1f).apply { marginStart = dp(5) }
+        row.addView(rej); row.addView(acc); c.addView(row)
+        val q = Pf.askingCount() - 1
+        if (q > 0) c.addView(tv("وفيه $q طلب تاني مستني بعده", 12.5f, GOLD, center = true))
+        root.addView(c)
     }
 
     // ---------------- السجل ----------------
@@ -6252,6 +6669,30 @@ class MainActivity : Activity() {
         }
         tc.addView(tv("الثقة مربوطة برقم الجهاز الثابت + سر اتعمل وقت أول قبول — لو حد سمّى جهازه بنفس الاسم أو أخد نفس الـ IP هيتسأل عادي.", 12f, MUTED))
         root.addView(tc)
+    }
+
+    // ---------------- PF1: الإعدادات — الكمبيوترات الموافق لها تقرا ملفات التلفون ----------------
+    private fun pfCard() {
+        val pc = card()
+        pc.addView(tv("الكمبيوتر يوصل لملفات التلفون", 15f, Color.WHITE, true))
+        pc.addView(tv("كمبيوتر موافق له يقدر يقرا ملفات التلفون وينزّلها على نفس الشبكة — قراية بس، من غير مسح ولا تعديل. " +
+            "دي موافقة لوحدها، غير موافقة استقبال الملفات اللي فوق.", 12.5f, MUTED))
+        val t = Pf.trust()
+        if (t.length() == 0) pc.addView(tv("مفيش كمبيوتر موافق له. لما الكمبيوتر يطلب، هيظهرلك طلب موافقة في Link.", 12.5f, MUTED))
+        for (k in t.keys().asSequence().toList()) {
+            val e = t.optJSONObject(k) ?: continue
+            val r = LinearLayout(this); r.orientation = LinearLayout.HORIZONTAL; r.gravity = Gravity.CENTER_VERTICAL; r.setPadding(0, dp(6), 0, dp(6))
+            r.addView(tv("✓ " + e.optString("n", "كمبيوتر") + "\n" + "من " + android.text.format.DateFormat.format("dd/MM/yyyy", e.optLong("at")), 13.5f, OK).apply { layoutParams = lp(0, WC, 1f) })
+            val b = btn("شيل") { Prot.touch(); Pf.revoke(k); toast("اتشال — الكمبيوتر هيسأل تاني"); build() }
+            b.layoutParams = lp(WC, WC)
+            r.addView(b); pc.addView(r)
+        }
+        if (Perm.allFiles(this)) pc.addView(tv("✓ «السماح بالوصول لكل الملفات» مفعّل — الكمبيوتر الموافق له يشوف كل الملفات.", 12.5f, OK))
+        else {
+            pc.addView(tv("⚠ «السماح بالوصول لكل الملفات» مش مفعّل — الكمبيوتر هيشوف جزء من الملفات بس (اللي النظام سامح بيه).", 12.5f, GOLD, true))
+            pc.addView(permBtn("اسمح بالوصول لكل الملفات") { Prot.touch(); openAllFilesSettings() })
+        }
+        root.addView(pc)
     }
 
     // ---------------- نتايج الاختيار ----------------
