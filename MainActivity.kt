@@ -3373,8 +3373,23 @@ class SiteService : AccessibilityService() {
     }
     /** أندرويد قديم ومتصفحات قديمة ممكن ما تبعتش أحداث محتوى بعد تحميل الصفحة، فبنفحص النافذة الحالية دوريًا. */
     private fun pollCheck() {
-        val root = try { rootInActiveWindow } catch (x: Exception) { null } ?: return
-        val pkg = root.packageName?.toString() ?: run { try { root.recycle() } catch (x: Exception) {}; return }
+        // كروم القديم: النافذة النشطة ممكن تبقى الكيبورد أو شاشة النظام وشريط العنوان في نافذة كروم وراها.
+        var root = try { rootInActiveWindow } catch (x: Exception) { null }
+        var pkg = root?.packageName?.toString()
+        if (pkg == null || (pkg !in Browsers.IDS && pkg !in Pure.YT_PKGS && pkg !in Rules.apps)) {
+            try {
+                for (w in windows) {
+                    val wr = try { w.root } catch (x: Exception) { null } ?: continue
+                    val wp = wr.packageName?.toString()
+                    if (wp != null && (wp in Browsers.IDS || wp in Pure.YT_PKGS || wp in Rules.apps)) {
+                        if (root != null) @Suppress("DEPRECATION") try { root.recycle() } catch (x: Exception) {}
+                        root = wr; pkg = wp; break
+                    }
+                    @Suppress("DEPRECATION") try { wr.recycle() } catch (x: Exception) {}
+                }
+            } catch (x: Exception) {}
+        }
+        if (root == null || pkg == null) { if (root != null) @Suppress("DEPRECATION") try { root.recycle() } catch (x: Exception) {}; return }
         val now = System.currentTimeMillis()
         try {
             if (pkg in Pure.YT_PKGS && Pure.youtubeAppBlocked(Rules.sites)) {
@@ -3386,9 +3401,16 @@ class SiteService : AccessibilityService() {
                 return
             }
             if (pkg in Browsers.IDS) {
-                val t = Browsers.readAddress(root, pkg) ?: return
-                val r = Pure.parseAddress(t) ?: return
-                if (Pure.hostBlocked(r.first, Rules.sites)) blockSite(pkg, r.first, now)
+                val t = Browsers.readAddress(root, pkg)
+                val r = if (t == null) null else Pure.parseAddress(t)
+                if (r != null) {
+                    try { Cfg.p.edit().putString("last_seen_host", r.first + "|" + now).apply() } catch (x: Exception) {}
+                    if (Pure.hostBlocked(r.first, Rules.sites)) { blockSite(pkg, r.first, now); return }
+                }
+                // شريط عنوان كروم القديم ممكن يبقى مخفي أو فاضي في الشجرة رغم إن الصفحة مفتوحة:
+                // بندوّر في شجرة النافذة على دومين محظور صريح (رابط مكتوب) ونقفله.
+                val deep = Browsers.blockedHostInTree(root, Rules.sites)
+                if (deep != null) blockSite(pkg, deep, now)
             } else if (Rules.sites.isNotEmpty() && pkg !in Pure.NEVER_APPS && pkg !in launchers && pkg != packageName) {
                 val t = Browsers.strictAddress(root) ?: return
                 val r = Pure.parseAddress(t) ?: return
@@ -3540,11 +3562,15 @@ class SiteService : AccessibilityService() {
         lastRun = now
         val root = rootFor(pkg) ?: return
         try {
-            val text = Browsers.readAddress(root, pkg) ?: return
-            val r = Pure.parseAddress(text) ?: return
-            Sites.see(r.first, r.second, Browsers.name(pkg), now)
-            // 4) موقع محظور في المتصفح
-            if (Pure.hostBlocked(r.first, Rules.sites)) blockSite(pkg, r.first, now)
+            val text = Browsers.readAddress(root, pkg)
+            val r = if (text == null) null else Pure.parseAddress(text)
+            if (r != null) {
+                Sites.see(r.first, r.second, Browsers.name(pkg), now)
+                try { Cfg.p.edit().putString("last_seen_host", r.first + "|" + now).apply() } catch (x: Exception) {}
+                if (Pure.hostBlocked(r.first, Rules.sites)) { blockSite(pkg, r.first, now); return }
+            }
+            val deep = Browsers.blockedHostInTree(root, Rules.sites)
+            if (deep != null) blockSite(pkg, deep, now)
         } catch (x: Exception) {
         } finally {
             @Suppress("DEPRECATION") try { root.recycle() } catch (x: Exception) {}
@@ -4414,20 +4440,48 @@ object Browsers {
     fun name(pkg: String) = NAMES[pkg] ?: pkg
 
     fun readAddress(root: AccessibilityNodeInfo, pkg: String): String? {
+        var first: String? = null
         for (id in IDS[pkg] ?: emptyList()) {
             val l = try { root.findAccessibilityNodeInfosByViewId("$pkg:id/$id") } catch (e: Exception) { null } ?: continue
             for (n in l) {
                 val focused = n.isFocused && n.isEditable
                 // بعض المتصفحات بتحط العنوان في الوصف مش في النص.
                 // متصفح قديم ممكن يسيب شريط العنوان مركّز بعد التحميل: لو النص موقع محظور فعلًا نقفله،
-                // لكن ما نسجلش موقع لسه بيتكتب.
+                // لكن ما نسجلش موقع لسه بيتكتب. ولو خانة بحث رجّعت موقع تاني، المحظور يكسب.
                 for (t in listOf(n.text?.toString(), n.contentDescription?.toString())) {
                     val r = if (t == null) null else Pure.parseAddress(t)
-                    if (r != null && (!focused || Pure.hostBlocked(r.first, Rules.sites))) return t
+                    if (r != null && (!focused || Pure.hostBlocked(r.first, Rules.sites))) {
+                        if (Pure.hostBlocked(r.first, Rules.sites)) return t
+                        if (first == null) first = t
+                    }
                 }
             }
         }
-        return scan(root)
+        return first ?: scan(root)
+    }
+
+    /** كروم القديم على أندرويد 5.1: شريط العنوان ممكن يختفي من الشجرة أو يبقى فاضي
+     *  والصفحة مفتوحة. بندوّر في نصوص النافذة على دومين محظور مكتوب صراحة كرابط
+     *  (youtube.com / m.youtube.com / youtu.be...) — مش كلمة يوتيوب لوحدها، علشان
+     *  بحث جوجل عن يوتيوب ما يتقفلش. للحظر بس، من غير تسجيل أي موقع. */
+    fun blockedHostInTree(root: AccessibilityNodeInfo, sites: Collection<String>): String? {
+        if (sites.isEmpty()) return null
+        val q = ArrayDeque<AccessibilityNodeInfo>(); q.add(root)
+        var seen = 0
+        while (q.isNotEmpty() && seen < 1200) {
+            val n = q.removeFirst(); seen++
+            for (x in listOf(n.text?.toString(), n.contentDescription?.toString())) {
+                if (x == null || x.length > 500) continue
+                for (tok in x.split(Regex("\\s+"))) {
+                    val clean = tok.trim().trim('(', ')', '[', ']', ',', '،', ';', ':', '<', '>', '\'', '"')
+                    if (!clean.contains('.')) continue
+                    val r = Pure.parseAddress(clean) ?: continue
+                    if (Pure.hostBlocked(r.first, sites)) return r.first
+                }
+            }
+            for (k in 0 until n.childCount) { val ch = try { n.getChild(k) } catch (e: Exception) { null }; if (ch != null) q.add(ch) }
+        }
+        return null
     }
 
     /** طريقة عامة: أي خانة اسمها فيه url/address/location/omnibar أو خانة كتابة فيها نص شكله موقع */
@@ -5554,6 +5608,10 @@ class MainActivity : Activity() {
             val lbAt = lb.substringAfterLast('|', "").toLongOrNull() ?: 0L
             if (lbAt > 0) bc.addView(tv("آخر موقع اتقفل هنا: " + lb.substringBeforeLast('|') + " — " +
                 android.text.format.DateFormat.format("dd/MM HH:mm", lbAt), 12.5f, MUTED))
+            val ls = try { Cfg.p.getString("last_seen_host", "") ?: "" } catch (x: Exception) { "" }
+            val lsAt = ls.substringAfterLast('|', "").toLongOrNull() ?: 0L
+            if (lsAt > 0) bc.addView(tv("آخر موقع شافه الحظر في المتصفح: " + ls.substringBeforeLast('|') + " — " +
+                android.text.format.DateFormat.format("dd/MM HH:mm", lsAt), 12.5f, MUTED))
         }
         bc.addView(tv("القايمة بتتغير من A2R Home بس. الحظر بيقرا شريط العنوان بس، وبره المتصفحات مفيش تسجيل مواقع.", 12f, MUTED))
         root.addView(bc)
