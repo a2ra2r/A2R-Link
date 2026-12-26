@@ -5,12 +5,15 @@
 // VPN محلي اختياري لتحديد السرعة بس (مقفول افتراضيًا، بيتفعّل من Home أو الإعدادات) — الترافيك بيطلع من نفس الشبكة من غير سيرفر برّه.
 // مفيش أي اتصال بالإنترنت من التطبيق نفسه غير التحديث: بيرد بس على أجهزة الشبكة الداخلية.
 // PF1: الكمبيوتر يوصل لملفات التلفون ويقراها (قراية بس) بعد موافقة «موافق دايمًا» — موافقة لوحدها، غير موافقة استقبال الملفات.
+// حظر المواقع: شريط العنوان بس (Accessibility، من غير VPN) — في المتصفحات ونوافذ المتصفح جوه التطبيقات والـPWA،
+// وبره المتصفحات المعروفة الحظر بس من غير أي تسجيل مواقع.
 // 1.6: حماية — الإعدادات بكلمة سر (بتتعمل أول مرة تفتحها)، و«منع المسح» (مدير الجهاز) و«قفل صفحات الإعدادات» — كل واحدة بزرار لوحدها، مقفولين من الأول.
 // الأيقونة في آخر الملف (A2R-ASSETS) وملف build.yml بيطلعها وقت البناء.
 package com.a2r.link
 
 import android.Manifest
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.app.AppOpsManager
 import android.app.Notification
@@ -216,14 +219,21 @@ object Pure {
     fun safeEq(a: String, b: String): Boolean = MessageDigest.isEqual(a.toByteArray(), b.toByteArray())
 
     // ---- 1.4: الحظر (القواعد جاية من A2R Home) ----
-    /** الموقع ده (أو أي حاجة تحته) محظور؟ youtube.com بيقفل m.youtube.com، بس مش notyoutube.com */
+    /** نفس الخدمة ليها أكتر من دومين: حظر أي واحد فيهم يقفل الباقي، حتى لو الحظر اتكتب يدويًا بدومين واحد بس.
+     *  يوتيوب: youtube.com وyoutu.be وyoutube-nocookie.com (وكل اللي تحتهم زي m/music).
+     *  YouTube Kids (youtubekids.com) مش فيهم قصدًا — حظر يوتيوب ميقفلش Kids. */
+    private val ALIAS_GROUPS = listOf(setOf("youtube.com", "youtu.be", "youtube-nocookie.com"))
+
+    /** الموقع ده (أو أي حاجة تحته) محظور؟ youtube.com بيقفل m.youtube.com وyoutu.be، بس مش notyoutube.com ولا youtubekids.com */
     fun hostBlocked(host: String, domains: Collection<String>): Boolean {
         val h = normHost(host)
+        val doms = HashSet<String>()
         for (d0 in domains) {
             val d = normHost(d0.trim())
-            if (d.isEmpty()) continue
-            if (h == d || h.endsWith(".$d")) return true
+            if (d.isNotEmpty()) doms.add(d)
         }
+        for (g in ALIAS_GROUPS) if (g.any { it in doms }) doms.addAll(g)
+        for (d in doms) if (h == d || h.endsWith(".$d")) return true
         return false
     }
 
@@ -1215,6 +1225,9 @@ class XRecv(val store: XStore, val host: XHost) {
             if (ps > f.s) { store.drop(f.pk); f.have = 0 } else f.have = maxOf(0L, ps)
             // ملف فاضي (0 بايت): مفيش بايتات هتيجي — بيتعمل على طول
             if (f.s == 0L && !f.done) try { store.open(f.pk, f, 0).close(); val (nm, u) = store.finish(f.pk, f); f.savedName = nm; f.uri = u; f.done = true } catch (e: Exception) {}
+            // الملف وصل كامل في محاولة قبل كده: المرسل هيعتبره خلص ومش هيبعت بايتات،
+            // فلازم يتختم هنا على طول وإلا الحالة تفضل «مستني» والملف موجود أصلًا
+            if (f.s > 0 && f.have >= f.s && !f.done) try { val (nm, u) = store.finish(f.pk, f); f.savedName = nm; f.uri = u; f.done = true } catch (e: Exception) {}
         }
         o.state = "accepted"; o.lastSeen = now
         o.startGot = o.got()
@@ -3334,6 +3347,9 @@ class SiteService : AccessibilityService() {
     private var lastAct = 0L          // آخر مرة قفلنا حاجة (علشان ميبقاش فيه لفّ)
     private var lastActKey = ""
     private var lastFb = 0L
+    private var lastUnknownRun = 0L
+    private var lastBlockHost = ""
+    private var lastBlockAt = 0L
     private var launchers: Set<String> = emptySet()
 
     override fun onServiceConnected() {
@@ -3351,19 +3367,58 @@ class SiteService : AccessibilityService() {
         Ui.changed()
     }
 
-    /** 1.4: المتصفحات زي الأول + التطبيقات المحظورة + فيسبوك (لو فيديوهات فيسبوك متحظرة). من غير قواعد = المتصفحات بس زي 1.3 */
+    /** 1.4: المتصفحات زي الأول + التطبيقات المحظورة + فيسبوك (لو فيديوهات فيسبوك متحظرة). من غير قواعد = المتصفحات بس زي 1.3.
+     *  لو فيه مواقع محظورة بنتابع كل التطبيقات، لأن نافذة المتصفح جوه تطبيق (Custom Tab) والـPWA
+     *  والمتصفحات اللي مش في القايمة أحداثها مش بتوصل أصلًا لو المتابعة مقصورة على القايمة —
+     *  وبره المتصفحات المعروفة بنقرا شريط العنوان الصريح للحظر بس، من غير تسجيل أي موقع. */
     private fun watchPackages() {
         try {
-            val want = LinkedHashSet<String>(Browsers.IDS.keys)
-            for (p in Rules.apps) if (Pure.pkgOk(p, launchers)) want.add(p)
-            if (Rules.fbv) want.addAll(Pure.FB_PKGS)
-            if (Prot.guardOn) want.addAll(Pure.GUARD_PKGS) // 1.6: «قفل صفحات الإعدادات»
             val i = serviceInfo ?: return
+            val all = Rules.sites.isNotEmpty()
+            val want: Set<String>? = if (all) null else {
+                val w = LinkedHashSet<String>(Browsers.IDS.keys)
+                for (p in Rules.apps) if (Pure.pkgOk(p, launchers)) w.add(p)
+                if (Rules.fbv) w.addAll(Pure.FB_PKGS)
+                if (Prot.guardOn) w.addAll(Pure.GUARD_PKGS) // 1.6: «قفل صفحات الإعدادات»
+                w
+            }
+            val oldFlags = i.flags; val oldTimeout = i.notificationTimeout
+            // علشان نوصل لنافذة المتصفح حتى لو النافذة النشطة هي الكيبورد أو نافذة منبثقة
+            i.flags = i.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+            i.notificationTimeout = 300
             val cur = i.packageNames?.toSet()
-            if (cur == want) return
-            i.packageNames = want.toTypedArray()
+            if (cur == want && i.flags == oldFlags && i.notificationTimeout == oldTimeout) return
+            i.packageNames = want?.toTypedArray()
             serviceInfo = i
         } catch (x: Exception) {}
+    }
+
+    /** جذر نافذة التطبيق ده بالذات، مش شرط النافذة النشطة (الكيبورد/المنبثقة بيخطفوها) */
+    private fun rootFor(pkg: String): AccessibilityNodeInfo? {
+        val r = try { rootInActiveWindow } catch (x: Exception) { null }
+        if (r != null && r.packageName?.toString() == pkg) return r
+        if (r != null) @Suppress("DEPRECATION") try { r.recycle() } catch (x: Exception) {}
+        try {
+            for (w in windows) {
+                val wr = try { w.root } catch (x: Exception) { null } ?: continue
+                if (wr.packageName?.toString() == pkg) return wr
+                @Suppress("DEPRECATION") try { wr.recycle() } catch (x: Exception) {}
+            }
+        } catch (x: Exception) {}
+        return null
+    }
+
+    /** موقع محظور ظهر: رجوع، ولو ظهر تاني في 20 ثانية (الرجوع مخرجش منه أو اتفتح تاني) → الشاشة الرئيسية على طول.
+     *  ونتأكد بعدها مرتين إنه لسه مش مفتوح. آخر قفل بيتحفظ علشان يبان في الشاشة. */
+    private fun blockSite(pkg: String, host: String, now: Long) {
+        if (cool("site:$host", now, 800)) return
+        val again = host == lastBlockHost && now - lastBlockAt < 20_000
+        lastBlockHost = host; lastBlockAt = now
+        try { Cfg.p.edit().putString("last_block", "$host|$now").apply() } catch (x: Exception) {}
+        performGlobalAction(if (again) GLOBAL_ACTION_HOME else GLOBAL_ACTION_BACK)
+        say("الموقع ده مقفول من A2R Home")
+        h.postDelayed({ stillOn(pkg, host) }, 900)
+        h.postDelayed({ stillOn(pkg, host) }, 2500)
     }
 
     override fun onInterrupt() {}
@@ -3406,20 +3461,32 @@ class SiteService : AccessibilityService() {
             } finally { @Suppress("DEPRECATION") try { root.recycle() } catch (x: Exception) {} }
             return
         }
-        if (now - lastRun < 700) return
+        // 3) تطبيق مش متصفح معروف: حظر بس (نافذة متصفح جوه تطبيق / PWA / متصفح مش في القايمة)،
+        //    شريط عنوان صريح بس ومن غير تسجيل أي موقع. بيشتغل بس لو فيه مواقع محظورة.
+        if (pkg !in Browsers.IDS) {
+            if (Rules.sites.isEmpty() || pkg in Pure.NEVER_APPS || pkg in launchers || pkg == packageName) return
+            if (now - lastUnknownRun < 900) return
+            lastUnknownRun = now
+            val root = rootFor(pkg) ?: return
+            try {
+                val t = Browsers.strictAddress(root) ?: return
+                val r = Pure.parseAddress(t) ?: return
+                if (Pure.hostBlocked(r.first, Rules.sites)) blockSite(pkg, r.first, now)
+            } catch (x: Exception) {
+            } finally {
+                @Suppress("DEPRECATION") try { root.recycle() } catch (x: Exception) {}
+            }
+            return
+        }
+        if (now - lastRun < 500) return
         lastRun = now
-        val root = try { rootInActiveWindow } catch (x: Exception) { null } ?: return
+        val root = rootFor(pkg) ?: return
         try {
-            if (root.packageName?.toString() != pkg) return
             val text = Browsers.readAddress(root, pkg) ?: return
             val r = Pure.parseAddress(text) ?: return
             Sites.see(r.first, r.second, Browsers.name(pkg), now)
-            // 3) موقع محظور في المتصفح: رجوع، ولو لسه هو → الشاشة الرئيسية
-            if (Pure.hostBlocked(r.first, Rules.sites) && !cool("site:${r.first}", now)) {
-                performGlobalAction(GLOBAL_ACTION_BACK); say("الموقع ده مقفول من A2R Home")
-                val host = r.first
-                h.postDelayed({ stillOn(pkg, host) }, 900)
-            }
+            // 4) موقع محظور في المتصفح
+            if (Pure.hostBlocked(r.first, Rules.sites)) blockSite(pkg, r.first, now)
         } catch (x: Exception) {
         } finally {
             @Suppress("DEPRECATION") try { root.recycle() } catch (x: Exception) {}
@@ -3453,12 +3520,15 @@ class SiteService : AccessibilityService() {
     }
 
     private fun stillOn(pkg: String, host: String) {
-        val root = try { rootInActiveWindow } catch (x: Exception) { null } ?: return
+        val root = rootFor(pkg) ?: return
         try {
-            if (root.packageName?.toString() != pkg) return
-            val t = Browsers.readAddress(root, pkg) ?: return
+            val t = (if (pkg in Browsers.IDS) Browsers.readAddress(root, pkg) else Browsers.strictAddress(root)) ?: return
             val r = Pure.parseAddress(t) ?: return
-            if (Pure.hostBlocked(r.first, Rules.sites)) { performGlobalAction(GLOBAL_ACTION_HOME); lastActKey = "site:$host"; lastAct = System.currentTimeMillis() }
+            if (Pure.hostBlocked(r.first, Rules.sites)) {
+                performGlobalAction(GLOBAL_ACTION_HOME)
+                lastActKey = "site:$host"; lastAct = System.currentTimeMillis()
+                lastBlockHost = r.first; lastBlockAt = lastAct
+            }
         } catch (x: Exception) {
         } finally { @Suppress("DEPRECATION") try { root.recycle() } catch (x: Exception) {} }
     }
@@ -4262,6 +4332,10 @@ object Browsers {
         "com.UCMobile.intl" to listOf("titlebar_url", "url"), "com.uc.browser.en" to listOf("titlebar_url"),
         "com.huawei.browser" to listOf("url", "search_bar"), "com.heytap.browser" to listOf("url_bar", "search_text"),
         "com.coloros.browser" to listOf("url_bar"), "com.transsion.phoenix" to listOf("url_bar"),
+        "com.vivo.browser" to listOf("url_bar", "address_bar"), "com.hihonor.browser" to listOf("url_bar", "address_bar"),
+        "org.chromium.chrome" to listOf("url_bar"), "com.opera.touch" to listOf("url_field", "url_bar"),
+        "com.microsoft.emmx.beta" to listOf("url_bar"), "com.microsoft.emmx.dev" to listOf("url_bar"),
+        "com.brave.browser_beta" to listOf("url_bar"), "com.brave.browser_nightly" to listOf("url_bar"),
     )
 
     val NAMES: Map<String, String> = mapOf(
@@ -4273,6 +4347,10 @@ object Browsers {
         "com.duckduckgo.mobile.android" to "DuckDuckGo", "com.yandex.browser" to "Yandex",
         "com.mi.globalbrowser" to "Mi Browser", "com.android.browser" to "المتصفح", "com.UCMobile.intl" to "UC", "com.uc.browser.en" to "UC",
         "com.huawei.browser" to "Huawei Browser", "com.heytap.browser" to "متصفح أوبو", "com.coloros.browser" to "متصفح أوبو", "com.transsion.phoenix" to "Phoenix",
+        "com.vivo.browser" to "متصفح فيفو", "com.hihonor.browser" to "متصفح هونر",
+        "org.chromium.chrome" to "Chromium", "com.opera.touch" to "Opera Touch",
+        "com.microsoft.emmx.beta" to "Edge", "com.microsoft.emmx.dev" to "Edge",
+        "com.brave.browser_beta" to "Brave", "com.brave.browser_nightly" to "Brave",
     )
 
     fun name(pkg: String) = NAMES[pkg] ?: pkg
@@ -4282,8 +4360,10 @@ object Browsers {
             val l = try { root.findAccessibilityNodeInfosByViewId("$pkg:id/$id") } catch (e: Exception) { null } ?: continue
             for (n in l) {
                 val ok = !(n.isFocused && n.isEditable) // بيكتب دلوقتي → لسه مش موقع
-                val t = n.text?.toString()
-                if (ok && t != null && Pure.parseAddress(t) != null) return t
+                if (!ok) continue
+                // بعض المتصفحات بتحط العنوان في الوصف مش في النص
+                for (t in listOf(n.text?.toString(), n.contentDescription?.toString()))
+                    if (t != null && Pure.parseAddress(t) != null) return t
             }
         }
         return scan(root)
@@ -4297,13 +4377,40 @@ object Browsers {
             val n = q.removeFirst(); seen++
             val id = (n.viewIdResourceName ?: "").lowercase(Locale.ROOT)
             val t = n.text?.toString()
-            if (t != null && !(n.isFocused && n.isEditable) && Pure.parseAddress(t) != null) {
-                if (id.contains("url") || id.contains("address") || id.contains("location") || id.contains("omnibar")) return t
-                if (fallback == null && (n.className?.toString() ?: "").contains("EditText")) fallback = t
+            if (!(n.isFocused && n.isEditable)) {
+                if (id.contains("url") || id.contains("address") || id.contains("location") || id.contains("omnibar")) {
+                    for (x in listOf(t, n.contentDescription?.toString()))
+                        if (x != null && Pure.parseAddress(x) != null) return x
+                } else if (t != null && fallback == null && (n.className?.toString() ?: "").contains("EditText") && Pure.parseAddress(t) != null) fallback = t
             }
             for (k in 0 until n.childCount) { val ch = try { n.getChild(k) } catch (e: Exception) { null }; if (ch != null) q.add(ch) }
         }
         return fallback
+    }
+
+    /** حظر بس بره المتصفحات المعروفة (نافذة متصفح جوه تطبيق / PWA / متصفح مش في القايمة):
+     *  شريط عنوان صريح بس — اسم الخانة شريط عنوان ومكانها فوق أو تحت الشاشة — علشان أي نص
+     *  شكله رابط جوه تطبيق عادي (محادثة مثلًا) ميقفلش التطبيق. مفيش تسجيل من هنا خالص. */
+    private val STRICT_IDS = listOf("url_bar", "address_bar", "omnibar", "location_bar", "url_field", "toolbar_url", "bro_omnibar")
+    fun strictAddress(root: AccessibilityNodeInfo): String? {
+        val scr = Rect(); root.getBoundsInScreen(scr)
+        val hgt = scr.height()
+        val topLim = if (hgt > 0) scr.top + (hgt * 0.30).toInt() else Int.MAX_VALUE
+        val botLim = if (hgt > 0) scr.top + (hgt * 0.72).toInt() else Int.MAX_VALUE
+        val q = ArrayDeque<AccessibilityNodeInfo>(); q.add(root)
+        var seen = 0
+        while (q.isNotEmpty() && seen < 300) {
+            val n = q.removeFirst(); seen++
+            val id = (n.viewIdResourceName ?: "").lowercase(Locale.ROOT)
+            if (STRICT_IDS.any { id.contains(it) } && !(n.isFocused && n.isEditable)) {
+                val b = Rect(); n.getBoundsInScreen(b)
+                if (b.bottom in 1..topLim || b.top >= botLim)
+                    for (x in listOf(n.text?.toString(), n.contentDescription?.toString()))
+                        if (x != null && Pure.parseAddress(x) != null) return x
+            }
+            for (k in 0 until n.childCount) { val ch = try { n.getChild(k) } catch (e: Exception) { null }; if (ch != null) q.add(ch) }
+        }
+        return null
     }
 }
 
@@ -4481,8 +4588,85 @@ class Upd(private val act: Activity) {
         cm?.activeNetworkInfo?.isConnected == true
     } catch (t: Throwable) { true }
 
+    // جذور شهادات عامة (base64 DER) — أندرويد ٥ ناقصه جذر سيرفر ملفات GitHub
+    // (release-assets.githubusercontent.com: «Trust anchor for certification path not found»)،
+    // فتنزيل التحديث كان بيفشل دايمًا على أندرويد 5.1. زي A2R Kids بالظبط:
+    // فحص النظام الأول، ولو رفض بس نجرّب الجذور العامة اللي جوه التطبيق.
+    // التحقق من اسم السيرفر زي ما هو، والملف بيتفحص باسم الحزمة والتوقيع قبل التسطيب.
+    val ROOTS = arrayOf(
+        /* ISRG_Root_X1 */ "MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAwTzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2VhcmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4WhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJuZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBYMTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygch77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6UA5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sWT8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyHB5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UCB5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUvKBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWnOlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE3xDk3SzynTnjh8BCNAw1FtxNrQHusEwMFxIt4I7mKZ9YIqioymCzLq9gwQbooMDQaHWBfEbwrbwqHyGO0aoSCqI3Haadr8faqU9GY/rOPNk3sgrDQoo//fb4hVC1CLQJ13hef4Y53CIrU7m2Ys6xt0nUW7/vGT1M0NPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkqhkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZLubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KKNFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5ORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7UrTkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdCjNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVcoyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPAmRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57demyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=",
+        /* ISRG_Root_X2 */ "MIICGzCCAaGgAwIBAgIQQdKd0XLq7qeAwSxs6S+HUjAKBggqhkjOPQQDAzBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJuZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBYMjAeFw0yMDA5MDQwMDAwMDBaFw00MDA5MTcxNjAwMDBaME8xCzAJBgNVBAYTAlVTMSkwJwYDVQQKEyBJbnRlcm5ldCBTZWN1cml0eSBSZXNlYXJjaCBHcm91cDEVMBMGA1UEAxMMSVNSRyBSb290IFgyMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEzZvVn4CDCuwJSvMWSj5cz3es3mcFDR0HttwW+1qLFNvicWDEukWVEYmO6gbf9yoWHKS5xcUy4APgHoIYOIvXRdgKam7mAHf7AlF9ItgKbppbd9/w+kHsOdx1ymgHDB/qo0IwQDAOBgNVHQ8BAf8EBAMCAQYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUfEKWrt5LSDv6kviejM9ti6lyN5UwCgYIKoZIzj0EAwMDaAAwZQIwe3lORlCEwkSHRhtFcP9Ymd70/aTSVaYgLXTWNLxBo1BfASdWtL4ndQavEi51mI38AjEAi/V3bNTIZargCyzuFJ0nN6T5U6VR5CmD1/iQMVtCnwr1/q4AaOeMSQ+2b1tbFfLn",
+        /* USERTrust_RSA_Certification_Authority */ "MIIF3jCCA8agAwIBAgIQAf1tMPyjylGoG7xkDjUDLTANBgkqhkiG9w0BAQwFADCBiDELMAkGA1UEBhMCVVMxEzARBgNVBAgTCk5ldyBKZXJzZXkxFDASBgNVBAcTC0plcnNleSBDaXR5MR4wHAYDVQQKExVUaGUgVVNFUlRSVVNUIE5ldHdvcmsxLjAsBgNVBAMTJVVTRVJUcnVzdCBSU0EgQ2VydGlmaWNhdGlvbiBBdXRob3JpdHkwHhcNMTAwMjAxMDAwMDAwWhcNMzgwMTE4MjM1OTU5WjCBiDELMAkGA1UEBhMCVVMxEzARBgNVBAgTCk5ldyBKZXJzZXkxFDASBgNVBAcTC0plcnNleSBDaXR5MR4wHAYDVQQKExVUaGUgVVNFUlRSVVNUIE5ldHdvcmsxLjAsBgNVBAMTJVVTRVJUcnVzdCBSU0EgQ2VydGlmaWNhdGlvbiBBdXRob3JpdHkwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQCAEmUXNg7D2wiz0KxXDXbtzSfTTK1Qg2HiqiBNCS1kCdzOiZ/MPans9s/B3PHTsdZ7NygRK0faOca8Ohm0X6a9fZ2jY0K2dvKpOyuR+OJv0OwWIJAJPuLodMkYtJHUYmTbf6MG8YgYapAiPLz+E/CHFHv25B+O1ORRxhFnRghRy4YUVD+8M/5+bJz/Fp0YvVGONaanZshyZ9shZrHUm3gDwFA66Mzw3LyeTP6vBZY1H1dat//O+T23LLb2VN3I5xI6Ta5MirdcmrS3ID3KfyI0rn47aGYBROcBTkZTmzNg95S+UzeQc0PzMsNT79uq/nROacdrjGCT3sTHDN/hMq7MkztReJVni+49Vv4M0GkPGw/zJSZrM233bkf6c0Plfg6lZrEpfDKEY1WJxA3Bk1QwGROs0303p+tdOmw1XNtB1xLaqUkL39iAigmTYo61Zs8liM2EuLE/pDkP2QKe6xJMlXzzawWpXhaDzLhn4ugTncxbgtNMs+1b/97lc6wjOy0AvzVVdAlJ2ElYGn+SNuZRkg7zJn0cTRe8yexDJtC/QV9AqURE9JnnV4eeUB9XVKg+/XRjL7FQZQnmWEIuQxpMtPAlR1n6BB6T1CZGSlCBst6+eLf8ZxXhyVeEHg9j1uliutZfVS7qXMYoCAQlObgOK6nyTJccBz8NUvXt7y+CDwIDAQABo0IwQDAdBgNVHQ4EFgQUU3m/WqorSs9UgOHYm8Cd8rIDZsswDgYDVR0PAQH/BAQDAgEGMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEMBQADggIBAFzUfA3P9wF9QZllDHPFUp/L+M+ZBn8b2kMVn54CVVeWFPFSPCeHlCjtHzoBN6J2/FNQwISbxmtOuowhT6KOVWKR82kV2LyI48SqC/3vqOlLVSoGIG1VeCkZ7l8wXEskEVX/JJpuXior7gtNn3/3ATiUFJVDBwn7YKnuHKsSjKCaXqeYalltiz8I+8jRRa8YFWSQEg9zKC7F4iRO/Fjs8PRF/iKz6y+O0tlFYQXBl2+odnKPi4w2r78NBc5xjeambx9spnFixdjQg3IM8WcRiQycE0xyNN+81XHfqnHd4blsjDwSXWXavVcStkNr/+XeTWYRUc+ZruwXtuhxkYzeSf7dNXGiFSeUHM9h4ya7b6NnJSFd5t0dCy5oGzuCr+yDZ4XUmFF0sbmZgIn/f3gZXHlKYC6SQK5MNyosycdiyA5d9zZbyuAlJQG03RoHnHcAP9Dc1ew91Pq7P8yF1m9/qS3fuQL39ZeatTXaw2ewh0qpKJ4jjv9cJ2vhsE/zB+4ALtRZh8tSQZXq9EfX7mRBVXyNWQKV3WKdwrnuWih0hKWbt5DHDAff9Yk2dDLWKMGwsAvgnEzDHNb842m1R0aBL6KCq9NjRHDEjf8tM7qtj3u1cIiuPhnPQCjY/MiQu12ZIvVS5ljFH4gxQ+6IHdfGjjxDah2nGN59PRbxYvnKkKj9",
+        /* USERTrust_ECC_Certification_Authority */ "MIICjzCCAhWgAwIBAgIQXIuZxVqUxdJxVt7NiYDMJjAKBggqhkjOPQQDAzCBiDELMAkGA1UEBhMCVVMxEzARBgNVBAgTCk5ldyBKZXJzZXkxFDASBgNVBAcTC0plcnNleSBDaXR5MR4wHAYDVQQKExVUaGUgVVNFUlRSVVNUIE5ldHdvcmsxLjAsBgNVBAMTJVVTRVJUcnVzdCBFQ0MgQ2VydGlmaWNhdGlvbiBBdXRob3JpdHkwHhcNMTAwMjAxMDAwMDAwWhcNMzgwMTE4MjM1OTU5WjCBiDELMAkGA1UEBhMCVVMxEzARBgNVBAgTCk5ldyBKZXJzZXkxFDASBgNVBAcTC0plcnNleSBDaXR5MR4wHAYDVQQKExVUaGUgVVNFUlRSVVNUIE5ldHdvcmsxLjAsBgNVBAMTJVVTRVJUcnVzdCBFQ0MgQ2VydGlmaWNhdGlvbiBBdXRob3JpdHkwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAQarFRaqfloI+d61SRvU8Za2EurxtW20eZzca7dnNYMYf3boIkDuAUU7FfO7l0/4iGzzvfUinngo4N+LZfQYcTxmdwlkWOrfzCjtHDix6EznPO/LlxTsV+zfTJ/ijTjeXmjQjBAMB0GA1UdDgQWBBQ64QmG1M8ZwpZ2dEl23OA1xmNjmjAOBgNVHQ8BAf8EBAMCAQYwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAwNoADBlAjA2Z6EWCNzklwBBHU6+4WMBzzuqQhFkoJ2UOQIReVx7Hfpkue4WQrO/isIJxOzksU0CMQDpKmFHjFJKS04YcPbWRNZu9YO6bVi9JNlWSOrvxKJGgYhqOkbRqZtNyWHa0V1Xahg=",
+        /* Sectigo_Public_Server_Authentication_Root_R46 */ "MIIFijCCA3KgAwIBAgIQdY39i658BwD6qSWn4cetFDANBgkqhkiG9w0BAQwFADBfMQswCQYDVQQGEwJHQjEYMBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMTYwNAYDVQQDEy1TZWN0aWdvIFB1YmxpYyBTZXJ2ZXIgQXV0aGVudGljYXRpb24gUm9vdCBSNDYwHhcNMjEwMzIyMDAwMDAwWhcNNDYwMzIxMjM1OTU5WjBfMQswCQYDVQQGEwJHQjEYMBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMTYwNAYDVQQDEy1TZWN0aWdvIFB1YmxpYyBTZXJ2ZXIgQXV0aGVudGljYXRpb24gUm9vdCBSNDYwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQCTvtU2UnXYASOgHEdCSe5jtrch/cSV1UgrJnwUUxDaef0rty2k1Cz66jLdScK5vQ9IPXtamFSvnl0xdE8H/FAh3aTPaE8bEmNtJZlMKpnzSDBh+oF8HqcIStw+KxwfGExxqjWMrfhu6DtK2eWUAtaJhBOqbchPM8xQljeSM9xfiOefVNlI8JhD1mb9nxc4Q8UBUQvX4yMPFF1bFOdLvt30yNoDN9HWOaEhUTCDsG3XME6WW5HwcCSrv0WBZEMNvSE6Lzzpng3LILVCJ8zab5vuZDCQOc2TZYEhMbUjUDM3IuM47fgxMMxF/mL50V0yeUKH32rMVhlATc6qu/m1dkmU8Sf4kaWD5QazYw6A3OASVYCmO2a0OYctyPDQ0RTp5A1NDvZdV3LFOxxHVp3i1fuBYYzMTYCQNFu31xR13NgESJ/AwSiItOkcyqex8Va3e0lMWeUgFaiEAin6OJRpmkkGj80feRQXEgyDet4fsZfu+Zd4KKTIRJLpfSYFplhym3kT2BFfrsU4YjRosoYwjviQYZ4ybPUHNs2iTG7sijbt8uaZFURww3y8nDnAtOFr94MlI1fZEoDlSfB1D++N6xybVCi0ITz8fAr/73trdf+LHaAZBav6+CuBQug4urv7qv094PPK306Xlynt8xhW6aWWrL3DkJiy4Pmi1KZHQ3xtzwIDAQABo0IwQDAdBgNVHQ4EFgQUVnNYZJX5khqwEioEYnmhQBWIIUkwDgYDVR0PAQH/BAQDAgGGMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEMBQADggIBAC9cmTz8Bl6MlC5w6tIyMY208FHVvArzZJ8HXtXBc2hkeqK5Duj5XYUtqDdFqij0lgVQYKlJfp/imTYpE0RHap1VIDzYm/EDMrraQKFz6oOht0SmDpkBm+S8f74TlH7Kph52gDY9hAaLMyZlbcp+nv4fjFg4exqDsQ+8FxG75gbMY/qB8oFM2gsQa6H61SilzwZAFv97fRheORKkU55+MkIQpiGRqRxOF3yEvJ+M0ejf5lG5Nkc/kLnHvALcWxxPDkjBJYOcCj+esQMzEhonrPcibCTRAUH4WAP+JWgiH5paPHxsnnVI84HxZmduTILA7rpXDhjvLpr3Etiga+kFpaHpaPi8TD8SHkXoUsCjvxInebnMMTzD9joiFgOgyY9mpFuiTdaBJQbpdqQACj7LzTWb4OE4y2BThihCQRxEV+ioratF4yUQvNs+ZUH7G6aXD+u5dHn5HrwdVw1Hr8Mvn4dGp+smWg9WY7ViYG4A++MnESLn/pmPNPW56MORcr3Ywx65LvKRRFHQV80MNNVIIb/bE/FmJUNS0nAiNs2fxBx1IK1jcmMGDw4nztJqDby1ORrp0XZ60Vzk50lJLVU3aPAaOpg+VBeHVOmmJ1CJeyAvP/+/oYtKR5j/K3tJPsMpRmAYQqszKbrAKbkTidOIijlBO8n9pu0f9GBj39ItVQGL",
+        /* Sectigo_Public_Server_Authentication_Root_E46 */ "MIICOjCCAcGgAwIBAgIQQvLM2htpN0RfFf51KBC49DAKBggqhkjOPQQDAzBfMQswCQYDVQQGEwJHQjEYMBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMTYwNAYDVQQDEy1TZWN0aWdvIFB1YmxpYyBTZXJ2ZXIgQXV0aGVudGljYXRpb24gUm9vdCBFNDYwHhcNMjEwMzIyMDAwMDAwWhcNNDYwMzIxMjM1OTU5WjBfMQswCQYDVQQGEwJHQjEYMBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMTYwNAYDVQQDEy1TZWN0aWdvIFB1YmxpYyBTZXJ2ZXIgQXV0aGVudGljYXRpb24gUm9vdCBFNDYwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAR2+pmpbiDt+dd34wc7qNs9Xzjoq1WmVk/WSOrsfy2qw7LFeeyZYX8QeccCWvkEN/U0NSt3zn8gj1KjAIns1aeibVvjS5KToID1AZTc8GgHHs3u/iVStSBDHBv+6xnOQ6OjQjBAMB0GA1UdDgQWBBTRItpMWfFLXyY4qp3W7usNw/upYTAOBgNVHQ8BAf8EBAMCAYYwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAwNnADBkAjAn7qRaqCG76UeXlImldCBteU/IvZNeWBj7LRoAasm4PdCkT0RHlAFWovgzJQxC36oCMB3q4S6ILuH5px0CMk7yn2xVdOOurvulGu7t0vzCAxHrRVxgED1cf5kDW21USAGKcw==",
+        /* DigiCert_Global_Root_G2 */ "MIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBhMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBHMjAeFw0xMzA4MDExMjAwMDBaFw0zODAxMTUxMjAwMDBaMGExCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IEcyMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuzfNNNx7a8myaJCtSnX/RrohCgiN9RlUyfuI2/Ou8jqJkTx65qsGGmvPrC3oXgkkRLpimn7Wo6h+4FR1IAWsULecYxpsMNzaHxmx1x7e/dfgy5SDN67sH0NO3Xss0r0upS/kqbitOtSZpLYl6ZtrAGCSYP9PIUkY92eQq2EGnI/yuum06ZIya7XzV+hdG82MHauVBJVJ8zUtluNJbd134/tJS7SsVQepj5WztCO7TG1F8PapspUwtP1MVYwnSlcUfIKdzXOS0xZKBgyMUNGPHgm+F6HmIcr9g+UQvIOlCsRnKPZzFBQ9RnbDhxSJITRNrw9FDKZJobq7nMWxM4MphQIDAQABo0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQUTiJUIBiV5uNu5g/6+rkS7QYXjzkwDQYJKoZIhvcNAQELBQADggEBAGBnKJRvDkhj6zHd6mcY1Yl9PMWLSn/pvtsrF9+wX3N3KjITOYFnQoQj8kVnNeyIv/iPsGEMNKSuIEyExtv4NeF22d+mQrvHRAiGfzZ0JFrabA0UWTW98kndth/Jsw1HKj2ZL7tcu7XUIOGZX1NGFdtom/DzMNU+MeKNhJ7jitralj41E6Vf8PlwUHBHQRFXGU7Aj64GxJUTFy8bJZ918rGOmaFvE7FBcf6IKshPECBV1/MUReXgRPTqh5Uykw7+U0b6LJ3/iyK5S9kJRaTepLiaWN0bfVKfjllDiIGknibVb63dDcY3fe0Dkhvld1927jyNxF1WW6LZZm6zNTflMrY=",
+        /* DigiCert_Global_Root_G3 */ "MIICPzCCAcWgAwIBAgIQBVVWvPJepDU1w6QP1atFcjAKBggqhkjOPQQDAzBhMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBHMzAeFw0xMzA4MDExMjAwMDBaFw0zODAxMTUxMjAwMDBaMGExCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IEczMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE3afZu4q4C/sLfyHS8L6+c/MzXRq8NOrexpu80JX28MzQC7phW1FGfp4tn+6OYwwX7Adw9c+ELkCDnOg/QW07rdOkFFk2eJ0DQ+4QE2xy3q6Ip6FrtUPOZ9wj/wMco+I+o0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQUs9tIpPmhxdiuNkHMEWNpYim8S8YwCgYIKoZIzj0EAwMDaAAwZQIxAK288mw/EkrRLTnDCgmXc/SINoyIJ7vmiI1Qhadj+Z4y3maTD/HMsQmP3Wyr+mt/oAIwOWZbwmSNuJ5Q3KjVSaLtx9zRSX8XAbjIho9OjIgrqJqpisXRAL34VOKa5Vt8sycX",
+        /* GTS_Root_R1 */ "MIIFVzCCAz+gAwIBAgINAgPlk28xsBNJiGuiFzANBgkqhkiG9w0BAQwFADBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjEwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAwWjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjEwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQC2EQKLHuOhd5s73L+UPreVp0A8of2C+X0yBoJx9vaMf/vo27xqLpeXo4xL+Sv2sfnOhB2x+cWX3u+58qPpvBKJXqeqUqv4IyfLpLGcY9vXmX7wCl7raKb0xlpHDU0QM+NOsROjyBhsS+z8CZDfnWQpJSMHobTSPS5g4M/SCYe7zUjwTcLCeoiKu7rPWRnWr4+wB7CeMfGCwcDfLqZtbBkOtdh+JhpFAz2weaSUKK0PfyblqAj+lug8aJRT7oM6iCsVlgmy4HqMLnXWnOunVmSPlk9orj2XwoSPwLxAwAtcvfaHszVsrBhQf4TgTM2S0yDpM7xSma8ytSmzJSq0SPly4cpk9+aCEI3oncKKiPo4Zor8Y/kB+Xj9e1x3+naH+uzfsQ55lVe0vSbv1gHR6xYKu44LtcXFilWr06zqkUspzBmkMiVOKvFlRNACzqrOSbTqn3yDsEB750Orp2yjj32JgfpMpf/VjsPOS+C12LOORc92wO1AK/1TD7Cn1TsNsYqiA94xrcx36m97PtbfkSIS5r762DL8EGMUUXLeXdYWk70paDPvOmbsB4om3xPXV2V4J95eSRQAogB/mqghtqmxlbCluQ0WEdrHbEg8QOB+DVrNVjzRlwW5y0vtOUucxD/SVRNuJLDWcfr0wbrM7Rv1/oFB2ACYPTrIrnqYNxgFlQIDAQABo0IwQDAOBgNVHQ8BAf8EBAMCAYYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQU5K8rJnEaK0gnhS9SZizv8IkTcT4wDQYJKoZIhvcNAQEMBQADggIBAJ+qQibbC5u+/x6Wki4+omVKapi6Ist9wTrYggoGxval3sBOh2Z5ofmmWJyq+bXmYOfg6LEeQkEzCzc9zolwFcq1JKjPa7XSQCGYzyI0zzvFIoTgxQ6KfF2I5DUkzps+GlQebtuyh6f88/qBVRRiClmpIgUxPoLW7ttXNLwzldMXG+gnoot7TiYaelpkttGsN/H9oPM47HLwEXWdyzRSjeZ2axfG34arJ45JK3VmgRAhpuo+9K4l/3wV3s6MJT/KYnAK9y8JZgfIPxz88NtFMN9iiMG1D53Dn0reWVlHxYciNuaCp+0KueIHoI17eko8cdLiA6EfMgfdG+RCzgwARWGAtQsgWSl4vflVy2PFPEz0tv/bal8xa5meLMFrUKTX5hgUvYU/Z6tGn6D/Qqc6f1zLXbBwHSs09dR2CQzreExZBfMzQsNhFRAbd03OIozUhfJFfbdT6u9AWpQKXCBfTkBdYiJ23//OYb2MI3jSNwLgjt7RETeJ9r/tSQdirpLsQBqvFAnZ0E6yove+7u7Y/9waLd64NnHi/Hm3lCXRSHNboTXns5lndcEZOitHTtNCjv0xyBZm2tIMPNuzjsmhDYAPexZ3FL//2wmUspO8IFgV6dtxQ/PeEMMA3KgqlbbC1j+Qa3bbbP6MvPJwNQzcmRk13NfIRmPVNnGuV/u3gm3c",
+        /* GTS_Root_R4 */ "MIICCTCCAY6gAwIBAgINAgPlwGjvYxqccpBQUjAKBggqhkjOPQQDAzBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjQwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAwWjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjQwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAATzdHOnaItgrkO4NcWBMHtLSZ37wWHO5t5GvWvVYRg1rkDdc/eJkTBa6zzuhXyiQHY7qca4R9gq55KRanPpsXI5nymfopjTX15YhmUPoYRlBtHci8nHc8iMai/lxKvRHYqjQjBAMA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBSATNbrdP9JNqPV2Py1PsVq8JQdjDAKBggqhkjOPQQDAwNpADBmAjEA6ED/g94D9J+uHXqnLrmvT/aDHQ4thQEd0dlq7A/Cr8deVl5c1RxYIigL9zC2L7F8AjEA8GE8p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD"
+    )
+    @Volatile private var sslF: javax.net.ssl.SSLSocketFactory? = null
+    @Volatile private var sslTried = false
+    private fun tmOf(ks: java.security.KeyStore?): javax.net.ssl.X509TrustManager? {
+        val f = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm()); f.init(ks)
+        return f.trustManagers.firstOrNull { it is javax.net.ssl.X509TrustManager } as? javax.net.ssl.X509TrustManager
+    }
+    private fun rootStore(): java.security.KeyStore {
+        val ks = java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType()); ks.load(null, null)
+        val cf = java.security.cert.CertificateFactory.getInstance("X.509")
+        for (i in ROOTS.indices) try {
+            val der = Base64.decode(ROOTS[i], Base64.DEFAULT)
+            ks.setCertificateEntry("a2r_root_" + i, cf.generateCertificate(java.io.ByteArrayInputStream(der)))
+        } catch (x: Throwable) {}
+        return ks
+    }
+    private fun sslFactory(): javax.net.ssl.SSLSocketFactory? {
+        if (sslTried) return sslF
+        synchronized(this) {
+            if (sslTried) return sslF
+            try {
+                val sys = tmOf(null)
+                val extra = tmOf(rootStore())
+                if (sys != null && extra != null) {
+                    val both = object : javax.net.ssl.X509TrustManager {
+                        override fun checkClientTrusted(ch: Array<java.security.cert.X509Certificate>, t: String) = sys.checkClientTrusted(ch, t)
+                        override fun checkServerTrusted(ch: Array<java.security.cert.X509Certificate>, t: String) {
+                            try { sys.checkServerTrusted(ch, t) } catch (e: java.security.cert.CertificateException) {
+                                try { extra.checkServerTrusted(ch, t) } catch (x: Throwable) { throw e }
+                            }
+                        }
+                        override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = sys.acceptedIssuers + extra.acceptedIssuers
+                    }
+                    val ctx = javax.net.ssl.SSLContext.getInstance("TLS"); ctx.init(null, arrayOf<javax.net.ssl.TrustManager>(both), null)
+                    sslF = ctx.socketFactory
+                }
+            } catch (t: Throwable) { sslF = null }
+            sslTried = true
+        }
+        return sslF
+    }
+
+    /** آخر سبب فشل باين للمستخدم بدل الفشل في صمت */
+    @Volatile var lastErr: String? = null
+    private fun errAr(t: Throwable?): String {
+        val m = (t?.message ?: "") + " " + (t?.javaClass?.simpleName ?: "")
+        return when {
+            m.contains("Trust anchor", true) || m.contains("Certificate", true) || m.contains("SSL", true) ->
+                "شهادة GitHub مش مقبولة على أندرويد القديم ده"
+            m.contains("UnknownHost", true) || m.contains("Unable to resolve", true) -> "مفيش نت أو الشبكة مش واصلة لـ GitHub"
+            m.contains("timeout", true) || m.contains("SocketTimeout", true) -> "النت بطيء أو GitHub مردّش في الوقت"
+            m.contains("HTTP ") -> "GitHub رد بـ " + m.substringAfter("HTTP ").take(3)
+            m.contains("no_downloads") -> "مش قادر أكتب في فولدر التنزيلات"
+            m.contains("apk") -> "الملف اللي نزل مش تحديث سليم لنفس التطبيق (حزمة/توقيع/نسخة)"
+            m.contains("size") -> "التنزيل مكملش (الحجم ناقص)"
+            m.contains("ENOSPC", true) || m.contains("No space", true) -> "المساحة مش مكفية"
+            else -> "سبب تقني: " + m.trim().take(90)
+        }
+    }
+
     private fun open(url: String): HttpURLConnection {
         val c = URL(url).openConnection() as HttpURLConnection
+        if (c is javax.net.ssl.HttpsURLConnection) { val f = sslFactory(); if (f != null) c.sslSocketFactory = f }
         c.connectTimeout = 15000; c.readTimeout = 20000
         c.setRequestProperty("User-Agent", "A2R-Link-Updater")
         return c
@@ -4517,9 +4701,11 @@ class Upd(private val act: Activity) {
                         if (n == APK_NAME) break
                     }
                 }
+                if (tag != null) lastErr = null
                 return tag != null
             }
-        } catch (t: Throwable) {
+            lastErr = "GitHub رد بـ " + c.responseCode
+        } catch (t: Throwable) { lastErr = errAr(t)
         } finally { try { c?.disconnect() } catch (t: Throwable) {} }
         // احتياطي: صفحة releases/latest بتحوّل على /releases/tag/vX
         try {
@@ -4533,10 +4719,11 @@ class Upd(private val act: Activity) {
                     val t = Uri.decode(loc.substring(k + 14))
                     tag = t; pageUrl = loc
                     apkUrl = "https://github.com/$OWNER/$REPO/releases/download/" + Uri.encode(t) + "/" + APK_NAME
+                    lastErr = null
                     return true
                 }
             }
-        } catch (t: Throwable) {
+        } catch (t: Throwable) { if (lastErr == null) lastErr = errAr(t)
         } finally { try { c?.disconnect() } catch (t: Throwable) {} }
         return false
     }
@@ -4707,7 +4894,7 @@ class Upd(private val act: Activity) {
                         publishBanner()
                         if (manual) toast("التحديث " + vTag(svTag) + " موجود في الشاشة الرئيسية")
                     }
-                    manual && !ok -> msg("مقدرتش أوصل لـ GitHub دلوقتي. جرّب تاني بعدين.")
+                    manual && !ok -> msg("مقدرتش أوصل لـ GitHub دلوقتي" + (lastErr?.let { " — $it" } ?: "") + ". جرّب تاني بعدين، أو نزّل التحديث من المتصفح:\n$WEB")
                     manual -> msg("إنت على آخر نسخة v" + curName())
                     ok -> publishBanner() // اتثبّت خلاص: الشريط بيختفي
                 }
@@ -4841,7 +5028,7 @@ class Upd(private val act: Activity) {
                     readyFile = f; kind = 2; saveState(); out = f
                 }
             } catch (ie: InterruptedException) { err = "cancel"
-            } catch (t: Throwable) { err = t.toString() }
+            } catch (t: Throwable) { err = t.toString(); lastErr = errAr(t) }
             val e = err; val done = out
             downloading = false
             act.runOnUiThread {
@@ -4854,12 +5041,12 @@ class Upd(private val act: Activity) {
                 if (svTag == tg && svGot > 0 && !svDone) {
                     kind = 1
                     bannerError = if (e == "cancel") null
-                        else "التنزيل وقف عند " + pct() + "% — دوس «استكمال التحميل» وهنكمّل من مكان ما وقف."
+                        else "التنزيل وقف عند " + pct() + "%" + (lastErr?.let { " — $it" } ?: "") + " — دوس «استكمال التحميل» وهنكمّل من مكان ما وقف."
                     publishBanner()
                     return@runOnUiThread
                 }
                 if (e == "cancel") { publishBanner(); return@runOnUiThread }
-                bannerError = "مش قادر ينزل التحديث، اتأكد من النت وجرّب تاني."
+                bannerError = "مش قادر ينزل التحديث" + (lastErr?.let { " — $it" } ?: "") + ". دوس «حاول تاني» أو «فتح في المتصفح»."
                 publishBanner()
             }
         }, "a2r-upd-dl").start()
@@ -5025,7 +5212,7 @@ class MainActivity : Activity() {
         when (page) {
             2 -> { sel.clear(); preferPeer = null; page = 0; build(); return }
             3 -> { page = 2; build(); return }
-            4, 5, 6 -> { page = 0; build(); return }
+            4, 5, 6, 7 -> { page = 0; build(); return }
         }
         @Suppress("DEPRECATION") super.onBackPressed()
     }
@@ -5190,7 +5377,7 @@ class MainActivity : Activity() {
         root.removeAllViews()
         sig = stateSig()
         if (page == 1) { if (Prot.hasPass) { buildSettings(); return } else page = 0 }
-        when (page) { 3 -> { buildRadar(); return }; 4 -> { buildTransfer(); return }; 5 -> { buildReceive(); return }; 6 -> { buildHistory(); return } }
+        when (page) { 3 -> { buildRadar(); return }; 4 -> { buildTransfer(); return }; 5 -> { buildReceive(); return }; 6 -> { buildHistory(); return }; 7 -> { buildRecvFolder(); return } }
         // العنوان + ⋮
         val top = LinearLayout(this); top.orientation = LinearLayout.HORIZONTAL; top.gravity = Gravity.CENTER_VERTICAL
         val head = LinearLayout(this); head.orientation = LinearLayout.VERTICAL; head.gravity = Gravity.CENTER_HORIZONTAL
@@ -5283,13 +5470,28 @@ class MainActivity : Activity() {
         Rules.load()
         val bc = card()
         bc.addView(tv("الحظر من A2R Home", 15f, Color.WHITE, true))
-        if (Rules.empty) bc.addView(tv("مفيش مواقع أو تطبيقات محظورة على الجهاز ده.", 12.5f, MUTED))
-        else {
+        if (Rules.empty) {
+            bc.addView(tv("مفيش مواقع أو تطبيقات محظورة على الجهاز ده — يعني مفيش قواعد حظر واصلة هنا لسه.", 12.5f, MUTED))
+            if (!Perm.access(this)) {
+                bc.addView(tv("✗ وكمان «تسهيل الاستخدام — المواقع» مقفول: لو اتبعت حظر من A2R Home مش هيشتغل غير لما يتفعّل.", 13f, BAD, true))
+                bc.addView(btn("افتح تسهيل الاستخدام") { open(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
+            }
+        } else {
             bc.addView(tv("${Rules.sites.size} موقع • ${Rules.apps.size} تطبيق" + (if (Rules.fbv) " • فيديوهات فيسبوك (تجريبي)" else ""), 14f, GOLD, true))
+            if (Rules.sites.isNotEmpty())
+                bc.addView(tv("المواقع: " + Rules.sites.take(12).joinToString("، ") + if (Rules.sites.size > 12) " …" else "", 12.5f, MUTED))
             if (Rules.at > 0) bc.addView(tv("آخر تحديث: " + android.text.format.DateFormat.format("dd/MM HH:mm", Rules.at), 12.5f, MUTED))
-            if (!Perm.access(this)) bc.addView(tv("✗ الحظر مش شغال: لازم «تسهيل الاستخدام — المواقع» يبقى مفعّل (فوق)", 13f, BAD, true))
+            if (Perm.access(this)) bc.addView(tv("✓ الحظر شغال على الجهاز ده (في المتصفح ونوافذ المتصفح جوه التطبيقات).", 13f, OK, true))
+            else {
+                bc.addView(tv("✗ الحظر مش شغال: لازم «تسهيل الاستخدام — المواقع» يبقى مفعّل.", 13f, BAD, true))
+                bc.addView(btn("افتح تسهيل الاستخدام", true) { open(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
+            }
+            val lb = try { Cfg.p.getString("last_block", "") ?: "" } catch (x: Exception) { "" }
+            val lbAt = lb.substringAfterLast('|', "").toLongOrNull() ?: 0L
+            if (lbAt > 0) bc.addView(tv("آخر موقع اتقفل هنا: " + lb.substringBeforeLast('|') + " — " +
+                android.text.format.DateFormat.format("dd/MM HH:mm", lbAt), 12.5f, MUTED))
         }
-        bc.addView(tv("القايمة بتتغير من A2R Home بس.", 12f, MUTED))
+        bc.addView(tv("القايمة بتتغير من A2R Home بس. الحظر بيقرا شريط العنوان بس، وبره المتصفحات مفيش تسجيل مواقع.", 12f, MUTED))
         root.addView(bc)
 
         // الربط — يظهر في الشاشة بس لحد أول ربط مع A2R Home (أو لو الربط كله اتلغى)
@@ -5554,6 +5756,7 @@ class MainActivity : Activity() {
         uc.addView(tv("التحديث", 15f, Color.WHITE, true))
         uc.addView(tv("النسخة اللي عندك: v" + (upd?.curName()?.ifEmpty { null } ?: VERSION), 13f, MUTED))
         uc.addView(btn(upd?.buttonLabel() ?: "دوّر على تحديث") { Prot.touch(); upd?.check(true) })
+        upd?.lastErr?.let { uc.addView(tv("✗ آخر محاولة تحديث وقفت: $it", 13f, BAD, true)) }
         uc.addView(tv("بيسأل GitHub عن آخر نسخة بس. التثبيت دايمًا بيسألك الأول (شاشة التثبيت بتاعة أندرويد)، وبياناتك والربط مش بيتمسحوا.", 12.5f, MUTED))
         root.addView(uc)
     }
@@ -5673,9 +5876,9 @@ class MainActivity : Activity() {
     private fun onUiChanged() {
         if (Speed.on && Speed.pending && resumed) maybeAskSpeed(false)
         val a = Xfer.recv.asking()
-        if (a != null && a.id != lastAsk && page in intArrayOf(0, 3, 4, 5, 6)) { lastAsk = a.id; trustBox = false; page = 5; build(); return }
+        if (a != null && a.id != lastAsk && page in intArrayOf(0, 3, 4, 5, 6, 7)) { lastAsk = a.id; trustBox = false; page = 5; build(); return }
         val pa = Pf.asking()
-        if (pa != null && pa.id != lastPfAsk && page in intArrayOf(0, 3, 4, 5, 6)) { lastPfAsk = pa.id; page = 5; build(); return }
+        if (pa != null && pa.id != lastPfAsk && page in intArrayOf(0, 3, 4, 5, 6, 7)) { lastPfAsk = pa.id; page = 5; build(); return }
         val s = stateSig()
         if (s != sig && page != 2) build() else runLive()
     }
@@ -6682,12 +6885,131 @@ class MainActivity : Activity() {
         root.addView(tv("⋮ = فتح • مشاركة • امسح • افتح الفولدر — السجل بيحتفظ بآخر ${Xfer.LOG_MAX} ملف", 12f, MUTED, center = true).apply { setPadding(0, dp(10), 0, 0) })
     }
 
-    private fun openRecvFolder() {
+    /** «المستلمة» جوه البرنامج: نفس فولدر الوصول الحقيقي Download/A2R وملفاته، بنفس شكل البرنامج.
+     *  (فتح فولدر من برّه كان بيودّي لشاشة تنزيلات النظام على أندرويد القديم وتبان فاضية
+     *  رغم إن الملف وصل واتحفظ، لأن الحفظ مباشرة في Download/A2R مش عن طريق التنزيلات.) */
+    private fun openRecvFolder() { goPage(7) }
+
+    private class RecvFile(val name: String, val rel: String, val size: Long, val at: Long, val uri: String)
+
+    /** ملفات فولدر الوصول الحقيقي: قراية مباشرة للفولدر (أندرويد القديم) + MediaStore Download/A2R
+     *  (أندرويد 10+) + سجل الوصول كاحتياطي، من غير تكرار. الأحدث الأول. */
+    private fun listRecvFiles(): List<RecvFile> {
+        val map = LinkedHashMap<String, RecvFile>()
+        fun put(f: RecvFile) {
+            val k = (f.rel + "/" + f.name).lowercase(Locale.ROOT)
+            val old = map[k]
+            if (old == null || (old.uri.startsWith("file:") && f.uri.startsWith("content:"))) map[k] = f
+        }
+        try {
+            val base = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "A2R")
+            if (base.isDirectory) {
+                val stack = ArrayDeque<Pair<File, String>>(); stack.add(base to "")
+                var n = 0
+                while (stack.isNotEmpty() && n < 2000) {
+                    val (d, rel) = stack.removeFirst()
+                    val kids = try { d.listFiles() } catch (e: Exception) { null } ?: continue
+                    for (k in kids) {
+                        if (k.isDirectory) { if (rel.count { it == '/' } < 7) stack.add(k to if (rel.isEmpty()) k.name else rel + "/" + k.name) }
+                        else if (k.isFile) { n++; put(RecvFile(k.name, rel, k.length(), k.lastModified(), Uri.fromFile(k).toString())) }
+                    }
+                }
+            }
+        } catch (e: Exception) {}
+        if (Build.VERSION.SDK_INT >= 29) try {
+            val cols = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.RELATIVE_PATH)
+            contentResolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cols,
+                MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?", arrayOf("Download/A2R%"), null)?.use { q ->
+                while (q.moveToNext()) {
+                    val rp = q.getString(4) ?: continue
+                    if (rp != "Download/A2R/" && !rp.startsWith("Download/A2R/")) continue
+                    val nm = q.getString(1) ?: continue
+                    val rel = rp.removePrefix("Download/A2R").trim('/')
+                    val u = android.content.ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, q.getLong(0))
+                    put(RecvFile(nm, rel, q.getLong(2), q.getLong(3) * 1000, u.toString()))
+                }
+            }
+        } catch (e: Exception) {}
+        try {
+            val a = Xfer.history()
+            for (i in 0 until a.length()) {
+                val o = a.optJSONObject(i) ?: continue
+                if (o.optString("d") != "in" || o.optString("st", "ok") != "ok") continue
+                val u = o.optString("u"); val nm = o.optString("n")
+                if (u.isEmpty() || nm.isEmpty()) continue
+                if (u.startsWith("file:") && !File(Uri.parse(u).path ?: "").exists()) continue
+                put(RecvFile(nm, o.optString("r"), o.optLong("s"), o.optLong("t"), u))
+            }
+        } catch (e: Exception) {}
+        return map.values.sortedByDescending { it.at }
+    }
+
+    private fun buildRecvFolder() {
+        root.addView(topBar("📁 المستلمة", { goPage(0) }))
+        root.addView(tv("فولدر الوصول الحقيقي: Download/A2R — اللي يوصل بيبان هنا على طول، ودوس على الملف علشان تفتحه.", 12.5f, MUTED))
+        val box = LinearLayout(this); box.orientation = LinearLayout.VERTICAL; root.addView(box)
+        box.addView(tv("بيقرا الفولدر…", 13f, MUTED, center = true).apply { setPadding(0, dp(24), 0, 0) })
+        root.addView(btn("افتح في مدير ملفات التلفون") { openRecvFolderExternal() })
+        Thread {
+            val files = listRecvFiles()
+            runOnUiThread {
+                if (page != 7) return@runOnUiThread
+                box.removeAllViews()
+                if (files.isEmpty()) box.addView(tv("الفولدر فاضي لسه — أول ما يوصلك ملف هيبان هنا.", 14f, MUTED, center = true).apply { setPadding(0, dp(30), 0, 0) })
+                for (f in files.take(300)) box.addView(recvRow(f))
+                if (files.size > 300) box.addView(tv("+ ${files.size - 300} ملف كمان في الفولدر", 12.5f, MUTED, center = true).apply { setPadding(0, dp(10), 0, 0) })
+            }
+        }.start()
+    }
+
+    private fun recvRow(f: RecvFile): LinearLayout {
+        val r = LinearLayout(this); r.orientation = LinearLayout.HORIZONTAL; r.gravity = Gravity.CENTER_VERTICAL
+        r.background = rounded(SURF, 14, 1, 0x1FFFFFFF); r.setPadding(dp(10), dp(8), dp(4), dp(8)); r.layoutParams = lp(MP, WC).apply { topMargin = dp(6) }
+        r.addView(badge(f.name))
+        val c = LinearLayout(this); c.orientation = LinearLayout.VERTICAL; c.layoutParams = lp(0, WC, 1f)
+        c.addView(tv((if (f.rel.isNotEmpty()) f.rel + "/" else "") + f.name, 14f, Color.WHITE, true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE })
+        c.addView(tv("⬇ " + XP.fmtBytes(f.size) + " • " + android.text.format.DateFormat.format("dd/MM HH:mm", f.at), 12f, MUTED))
+        r.addView(c)
+        r.addView(TextView(this).apply {
+            text = "⋮"; textSize = 22f; setTextColor(MUTED); gravity = Gravity.CENTER; layoutParams = lp(dp(40), dp(44))
+            setOnClickListener { v ->
+                val pm = android.widget.PopupMenu(this@MainActivity, v)
+                pm.menu.add(0, 1, 0, "فتح"); pm.menu.add(0, 2, 0, "مشاركة"); pm.menu.add(0, 3, 0, "امسح الملف من الجهاز")
+                pm.setOnMenuItemClickListener { mi ->
+                    when (mi.itemId) {
+                        1 -> openFile(f.uri, f.name)
+                        2 -> {
+                            val i = Intent(Intent.ACTION_SEND).apply { type = Xfer.mimeOf(f.name); putExtra(Intent.EXTRA_STREAM, Uri.parse(f.uri)); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                            try { startActivity(Intent.createChooser(i, "شارك بـ…")) } catch (e: Exception) { toast("مفيش تطبيق للمشاركة") }
+                        }
+                        3 -> android.app.AlertDialog.Builder(this@MainActivity).setMessage("تمسح «${f.name}» من Download/A2R؟ المسح نهائي.")
+                            .setPositiveButton("امسح") { _, _ ->
+                                var ok = false
+                                try { val u = Uri.parse(f.uri); ok = if (u.scheme == "file") File(u.path ?: "").delete() else contentResolver.delete(u, null, null) > 0 } catch (e: Exception) {}
+                                toast(if (ok) "اتمسح" else "معرفتش أمسحه"); build()
+                            }.setNegativeButton("لا", null).show()
+                    }
+                    true
+                }
+                pm.show()
+            }
+        })
+        r.setOnClickListener { openFile(f.uri, f.name) }
+        return r
+    }
+
+    private fun openRecvFolderExternal() {
         val tries = ArrayList<Intent>()
         if (Build.VERSION.SDK_INT >= 26) {
             val u = Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload%2FA2R")
             tries.add(Intent(Intent.ACTION_VIEW).apply { setDataAndType(u, "vnd.android.document/directory"); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) })
             tries.add(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply { putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, u) })
+        }
+        // أندرويد القديم: مدير الملفات على الفولدر نفسه قبل شاشة التنزيلات (اللي بتبان فاضية)
+        if (Build.VERSION.SDK_INT < 24) {
+            val d = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "A2R"); d.mkdirs()
+            tries.add(Intent(Intent.ACTION_VIEW).apply { setDataAndType(Uri.fromFile(d), "resource/folder") })
         }
         tries.add(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS))
         for (i in tries) { try { if (i.action == Intent.ACTION_OPEN_DOCUMENT_TREE) startActivityForResult(i, 80) else startActivity(i); return } catch (e: Exception) {} }
