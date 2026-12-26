@@ -252,6 +252,10 @@ object Pure {
     fun domainOk(d: String): Boolean = d.length <= 100 && DOM_RE.matches(d)
 
     val FB_PKGS = setOf("com.facebook.katana", "com.facebook.lite")
+    /** تطبيق يوتيوب نفسه: حظر موقع يوتيوب يقفله كمان، لأن متصفحات قديمة بتحوّل youtube.com للتطبيق.
+     *  YouTube Kids مش هنا قصدًا. */
+    val YT_PKGS = setOf("com.google.android.youtube", "app.revanced.android.youtube")
+    fun youtubeAppBlocked(sites: Collection<String>): Boolean = hostBlocked("youtube.com", sites)
     private val FB_VIDEO_WORDS = listOf("reels", "reel", "watch", "video", "videos", "ريلز", "فيديو", "الفيديو", "فيديوهات", "مقاطع ريلز")
 
     /** فيسبوك: تبويب الفيديو/Reels متختار؟ (selected + اسمه فيه كلمة فيديو) — تجريبي وبحذر */
@@ -3351,6 +3355,48 @@ class SiteService : AccessibilityService() {
     private var lastBlockHost = ""
     private var lastBlockAt = 0L
     private var launchers: Set<String> = emptySet()
+    private var lastBeat = 0L
+    private val poll = object : Runnable {
+        override fun run() {
+            try {
+                beat()
+                if (Rules.sites.isNotEmpty() || Rules.apps.isNotEmpty()) pollCheck()
+            } catch (x: Exception) {}
+            h.postDelayed(this, 1200)
+        }
+    }
+    private fun beat() {
+        val now = System.currentTimeMillis()
+        if (now - lastBeat < 10_000) return
+        lastBeat = now
+        try { Cfg.p.edit().putLong("acc_seen", now).apply() } catch (x: Exception) {}
+    }
+    /** أندرويد قديم ومتصفحات قديمة ممكن ما تبعتش أحداث محتوى بعد تحميل الصفحة، فبنفحص النافذة الحالية دوريًا. */
+    private fun pollCheck() {
+        val root = try { rootInActiveWindow } catch (x: Exception) { null } ?: return
+        val pkg = root.packageName?.toString() ?: run { try { root.recycle() } catch (x: Exception) {}; return }
+        val now = System.currentTimeMillis()
+        try {
+            if (pkg in Pure.YT_PKGS && Pure.youtubeAppBlocked(Rules.sites)) {
+                if (!cool("ytapp:$pkg", now, 800)) { performGlobalAction(GLOBAL_ACTION_HOME); say("يوتيوب مقفول من A2R Home") }
+                return
+            }
+            if (pkg in Rules.apps && Pure.pkgOk(pkg, launchers)) {
+                if (!cool("app:$pkg", now, 800)) { performGlobalAction(GLOBAL_ACTION_HOME); say("التطبيق ده مقفول من A2R Home") }
+                return
+            }
+            if (pkg in Browsers.IDS) {
+                val t = Browsers.readAddress(root, pkg) ?: return
+                val r = Pure.parseAddress(t) ?: return
+                if (Pure.hostBlocked(r.first, Rules.sites)) blockSite(pkg, r.first, now)
+            } else if (Rules.sites.isNotEmpty() && pkg !in Pure.NEVER_APPS && pkg !in launchers && pkg != packageName) {
+                val t = Browsers.strictAddress(root) ?: return
+                val r = Pure.parseAddress(t) ?: return
+                if (Pure.hostBlocked(r.first, Rules.sites)) blockSite(pkg, r.first, now)
+            }
+        } catch (x: Exception) {
+        } finally { @Suppress("DEPRECATION") try { root.recycle() } catch (x: Exception) {} }
+    }
 
     override fun onServiceConnected() {
         CrashLog.install(this)
@@ -3363,6 +3409,7 @@ class SiteService : AccessibilityService() {
         } catch (x: Exception) { emptySet() }
         Rules.hook = { h.post { watchPackages() } }
         watchPackages()
+        beat(); h.removeCallbacks(poll); h.postDelayed(poll, 1200)
         LinkService.start(this)
         Ui.changed()
     }
@@ -3384,8 +3431,12 @@ class SiteService : AccessibilityService() {
             }
             val oldFlags = i.flags; val oldTimeout = i.notificationTimeout
             // علشان نوصل لنافذة المتصفح حتى لو النافذة النشطة هي الكيبورد أو نافذة منبثقة
-            i.flags = i.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-            i.notificationTimeout = 300
+            i.flags = i.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+            i.eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
+                AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED or AccessibilityEvent.TYPE_VIEW_FOCUSED
+            i.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
+            i.notificationTimeout = 100
             val cur = i.packageNames?.toSet()
             if (cur == want && i.flags == oldFlags && i.notificationTimeout == oldTimeout) return
             i.packageNames = want?.toTypedArray()
@@ -3423,7 +3474,7 @@ class SiteService : AccessibilityService() {
 
     override fun onInterrupt() {}
 
-    override fun onUnbind(intent: Intent?): Boolean { Rules.hook = null; Sites.flush(); Ui.changed(); return super.onUnbind(intent) }
+    override fun onUnbind(intent: Intent?): Boolean { h.removeCallbacks(poll); Rules.hook = null; Sites.flush(); Ui.changed(); return super.onUnbind(intent) }
 
     private fun say(t: String) { try { Toast.makeText(this, t, Toast.LENGTH_SHORT).show() } catch (x: Exception) {} }
 
@@ -3435,7 +3486,14 @@ class SiteService : AccessibilityService() {
 
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {
         val pkg = e?.packageName?.toString() ?: return
-        val now = System.currentTimeMillis()
+        val now = System.currentTimeMillis(); beat()
+        // تطبيق يوتيوب نفسه لو موقع يوتيوب محظور (المتصفح القديم بيحوّل الرابط للتطبيق)
+        if (pkg in Pure.YT_PKGS && Pure.youtubeAppBlocked(Rules.sites)) {
+            if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || now - lastAct > 2500) {
+                if (!cool("ytapp:$pkg", now, 800)) { performGlobalAction(GLOBAL_ACTION_HOME); say("يوتيوب مقفول من A2R Home") }
+            }
+            return
+        }
         // 0) 1.6: صفحة في إعدادات الموبايل بتقفل/تمسح A2R Link → الشاشة الرئيسية (إلا لو الإعدادات اتفتحت بكلمة السر من دقيقتين)
         if (pkg in Pure.GUARD_PKGS) {
             if (Prot.guardOn && !Prot.inGrace) guard(e, pkg, now)
@@ -4359,11 +4417,14 @@ object Browsers {
         for (id in IDS[pkg] ?: emptyList()) {
             val l = try { root.findAccessibilityNodeInfosByViewId("$pkg:id/$id") } catch (e: Exception) { null } ?: continue
             for (n in l) {
-                val ok = !(n.isFocused && n.isEditable) // بيكتب دلوقتي → لسه مش موقع
-                if (!ok) continue
-                // بعض المتصفحات بتحط العنوان في الوصف مش في النص
-                for (t in listOf(n.text?.toString(), n.contentDescription?.toString()))
-                    if (t != null && Pure.parseAddress(t) != null) return t
+                val focused = n.isFocused && n.isEditable
+                // بعض المتصفحات بتحط العنوان في الوصف مش في النص.
+                // متصفح قديم ممكن يسيب شريط العنوان مركّز بعد التحميل: لو النص موقع محظور فعلًا نقفله،
+                // لكن ما نسجلش موقع لسه بيتكتب.
+                for (t in listOf(n.text?.toString(), n.contentDescription?.toString())) {
+                    val r = if (t == null) null else Pure.parseAddress(t)
+                    if (r != null && (!focused || Pure.hostBlocked(r.first, Rules.sites))) return t
+                }
             }
         }
         return scan(root)
@@ -4377,12 +4438,13 @@ object Browsers {
             val n = q.removeFirst(); seen++
             val id = (n.viewIdResourceName ?: "").lowercase(Locale.ROOT)
             val t = n.text?.toString()
-            if (!(n.isFocused && n.isEditable)) {
-                if (id.contains("url") || id.contains("address") || id.contains("location") || id.contains("omnibar")) {
-                    for (x in listOf(t, n.contentDescription?.toString()))
-                        if (x != null && Pure.parseAddress(x) != null) return x
-                } else if (t != null && fallback == null && (n.className?.toString() ?: "").contains("EditText") && Pure.parseAddress(t) != null) fallback = t
-            }
+            val focused = n.isFocused && n.isEditable
+            if (id.contains("url") || id.contains("address") || id.contains("location") || id.contains("omnibar")) {
+                for (x in listOf(t, n.contentDescription?.toString())) {
+                    val r = if (x == null) null else Pure.parseAddress(x)
+                    if (r != null && (!focused || Pure.hostBlocked(r.first, Rules.sites))) return x
+                }
+            } else if (!focused && t != null && fallback == null && (n.className?.toString() ?: "").contains("EditText") && Pure.parseAddress(t) != null) fallback = t
             for (k in 0 until n.childCount) { val ch = try { n.getChild(k) } catch (e: Exception) { null }; if (ch != null) q.add(ch) }
         }
         return fallback
@@ -5481,7 +5543,9 @@ class MainActivity : Activity() {
             if (Rules.sites.isNotEmpty())
                 bc.addView(tv("المواقع: " + Rules.sites.take(12).joinToString("، ") + if (Rules.sites.size > 12) " …" else "", 12.5f, MUTED))
             if (Rules.at > 0) bc.addView(tv("آخر تحديث: " + android.text.format.DateFormat.format("dd/MM HH:mm", Rules.at), 12.5f, MUTED))
-            if (Perm.access(this)) bc.addView(tv("✓ الحظر شغال على الجهاز ده (في المتصفح ونوافذ المتصفح جوه التطبيقات).", 13f, OK, true))
+            val accSeen = Cfg.p.getLong("acc_seen", 0L)
+            if (Perm.access(this) && System.currentTimeMillis() - accSeen < 120_000) bc.addView(tv("✓ الحظر شغال على الجهاز ده (في المتصفح ونوافذ المتصفح جوه التطبيقات).", 13f, OK, true))
+            else if (Perm.access(this)) bc.addView(tv("⚠ تسهيل الاستخدام مفعّل بس الخدمة مش بترد دلوقتي — اقفله وفعّله تاني من الإعدادات تحت.", 13f, BAD, true))
             else {
                 bc.addView(tv("✗ الحظر مش شغال: لازم «تسهيل الاستخدام — المواقع» يبقى مفعّل.", 13f, BAD, true))
                 bc.addView(btn("افتح تسهيل الاستخدام", true) { open(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
